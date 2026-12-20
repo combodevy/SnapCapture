@@ -37,7 +37,8 @@ Grab the latest standalone `CaptureTool.exe` from the [Releases page](https://gi
     *   **Upgraded Mosaic Engine**: Region-scoped LRU cache (each stroke preserves its own block size & style), linear-time `O(W·H)` 3-pass Box Blur approximating true Gaussian blur, and proper config persistence.
     *   **~1000x Faster Window Detection**: Snapshots visible windows once in Z-order on capture start for pure-memory hit testing.
     *   **Zero-Allocation Low-Level Hooks**: Precompiled integer hotkey bitmasks and asynchronous `PostMessage` recording eliminate heap churn and hook-timeout drops.
-    *   **System Polish**: Proper JSON string unescaping (fixes backslash doubling in `save_directory`), clipboard `OpenClipboard` retry + 24bpp DIB & exact-length PNG writes, true 32bpp anti-aliased tray icon with `TaskbarCreated` recovery, "Clear directory" button in Settings, and launching a second instance triggers capture immediately.
+    *   **Redesigned Modern Dark Settings Center**: Fully custom-drawn frameless rounded two-column sidebar UI (`General & Capture`, `Hotkeys`, `Output & Storage`, `Annotation Defaults`) with animated pill switches, segmented controls, tactile 3D keycap recorder & preset chips, modern Explorer folder picker (`IFileOpenDialog`), live rounded-rectangle & mosaic default sliders, and one-click reset.
+    *   **System Polish**: Proper JSON string unescaping (fixes backslash doubling in `save_directory`), clipboard `OpenClipboard` retry + 24bpp DIB & exact-length PNG writes, true 32bpp anti-aliased tray icon with `TaskbarCreated` recovery, and launching a second instance triggers capture immediately.
 
 ## Shortcuts
 

@@ -77,14 +77,15 @@ ToolbarLayout ComputeToolbarLayout(const RECT& selOverlay,
 
     std::vector<Spec> specs;
     if (longPreviewActive) {
-        specs = {
+        const Spec longSpecs[] = {
             { ToolAction::Pin,     0xFFD2D2D8u, L"贴图到屏幕 (T)", true, false },
             { ToolAction::Save,    0xFFD2D2D8u, L"另存为 PNG (Ctrl+S)", true, true },
             { ToolAction::Cancel,  0xFFF05C5Cu, L"取消 (Esc)", true, false },
             { ToolAction::Confirm, 0xFF2ECC71u, L"完成并复制 (Enter)", true, false }
         };
+        specs.assign(std::begin(longSpecs), std::end(longSpecs));
     } else {
-        specs = {
+        const Spec normalSpecs[] = {
             { ToolAction::Rect,        0xFFD2D2D8u, L"矩形 (1)", true, false },
             { ToolAction::Circle,      0xFFD2D2D8u, L"椭圆 (2)", true, false },
             { ToolAction::Arrow,       0xFFD2D2D8u, L"箭头 (3)", true, false },
@@ -101,6 +102,7 @@ ToolbarLayout ComputeToolbarLayout(const RECT& selOverlay,
             { ToolAction::Cancel,      0xFFF05C5Cu, L"取消 (Esc)", true, false },
             { ToolAction::Confirm,     0xFF2ECC71u, L"完成并复制 (Enter)", true, false }
         };
+        specs.assign(std::begin(normalSpecs), std::end(normalSpecs));
     }
 
     int totalW = padX * 2;
