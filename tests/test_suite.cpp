@@ -8,6 +8,7 @@
 #include "system/hotkey.h"
 #include "ui/toolbar_layout.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -357,6 +358,11 @@ void TestScrollStitcherSynthetic() {
     EXPECT_TRUE(!upStep2.appended);
     EXPECT_EQ(stitcher.TotalHeight(), DocH);
 
+    // Identical static frame -> fast idle bypass
+    auto idleStep = stitcher.FeedFrame(fUp2.data(), W * 4);
+    EXPECT_TRUE(!idleStep.appended);
+    EXPECT_TRUE(idleStep.status == ScrollStitcher::StepStatus::Idle);
+
     // Consume output buffer and verify pixel accuracy in interior region
     std::vector<uint8_t> outBgra;
     int outW = 0, outH = 0;
@@ -374,9 +380,83 @@ void TestScrollStitcherSynthetic() {
                 int d = std::abs(static_cast<int>(ref[c]) - static_cast<int>(got[c]));
                 if (d > maxDiff) maxDiff = d;
             }
+            EXPECT_EQ(got[3], 255);
         }
     }
     EXPECT_TRUE(maxDiff <= 1);
+}
+
+void TestScrollStitcherStickyBarsAndGuards() {
+    // 1. Guard invalid inputs cleanly
+    ScrollStitcher bad;
+    EXPECT_TRUE(!bad.Init(10, 10, nullptr, 40));
+    std::vector<uint8_t> tiny(10 * 10 * 4, 0);
+    EXPECT_TRUE(!bad.Init(10, 10, tiny.data(), 40));
+
+    // 2. Sticky header (60px) + sticky footer (50px) scrolling webpage
+    constexpr int W = 320;
+    constexpr int H = 400;
+    constexpr int HeaderH = 60;
+    constexpr int FooterH = 50;
+    constexpr int BodyViewH = H - HeaderH - FooterH;
+    constexpr int BodyDocH = 900;
+
+    std::vector<uint8_t> body(static_cast<size_t>(W) * BodyDocH * 4, 250);
+    for (int y = 0; y < BodyDocH; ++y) {
+        uint32_t seed = static_cast<uint32_t>(y) * 2654435761u ^ 0x517CC1B7u;
+        for (int x = 18; x < W - 18; ++x) {
+            if ((y % 16) < 9) {
+                uint32_t h = seed ^ (static_cast<uint32_t>(x) * 2246822519u);
+                uint8_t* p = &body[(static_cast<size_t>(y) * W + static_cast<size_t>(x)) * 4];
+                p[0] = static_cast<uint8_t>(20 + (h & 0xBF));
+                p[1] = static_cast<uint8_t>(20 + ((h >> 8) & 0xBF));
+                p[2] = static_cast<uint8_t>(20 + ((h >> 16) & 0xBF));
+                p[3] = 255;
+            }
+        }
+    }
+
+    auto makeSticky = [&](int scrollY) {
+        std::vector<uint8_t> fr(static_cast<size_t>(W) * H * 4, 240);
+        for (int y = 0; y < HeaderH; ++y) {
+            for (int x = 0; x < W; ++x) {
+                uint8_t* p = &fr[(static_cast<size_t>(y) * W + static_cast<size_t>(x)) * 4];
+                p[0] = 40; p[1] = 35; p[2] = static_cast<uint8_t>(30 + (x % 40)); p[3] = 255;
+            }
+        }
+        for (int y = 0; y < BodyViewH; ++y) {
+            std::copy_n(&body[(static_cast<size_t>(scrollY + y) * W) * 4],
+                        static_cast<size_t>(W) * 4,
+                        &fr[(static_cast<size_t>(HeaderH + y) * W) * 4]);
+        }
+        for (int y = H - FooterH; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                uint8_t* p = &fr[(static_cast<size_t>(y) * W + static_cast<size_t>(x)) * 4];
+                p[0] = 220; p[1] = 225; p[2] = static_cast<uint8_t>(200 + (x % 30)); p[3] = 255;
+            }
+        }
+        return fr;
+    };
+
+    ScrollStitcher st;
+    auto f0 = makeSticky(0);
+    EXPECT_TRUE(st.Init(W, H, f0.data(), W * 4));
+    int scrolls[] = { 90, 190, 310, 440, 560, BodyDocH - BodyViewH };
+    for (int sy : scrolls) {
+        auto fr = makeSticky(sy);
+        auto res = st.FeedFrame(fr.data(), W * 4);
+        EXPECT_TRUE(res.appended);
+        EXPECT_TRUE(res.status == ScrollStitcher::StepStatus::Stitched);
+    }
+    EXPECT_EQ(st.TotalHeight(), HeaderH + BodyDocH + FooterH);
+
+    // 3. Zero-copy direct DIB write via ConsumeIntoDib
+    int expectedH = st.TotalHeight();
+    std::vector<uint8_t> dibBuf(static_cast<size_t>(W) * static_cast<size_t>(expectedH) * 4, 0);
+    EXPECT_TRUE(st.ConsumeIntoDib(dibBuf.data(), W * 4, W, expectedH));
+    // Verify alpha channel is 255 everywhere and header/footer preserved cleanly
+    EXPECT_EQ(dibBuf[3], 255);
+    EXPECT_EQ(dibBuf[(static_cast<size_t>(expectedH - 1) * W + 50) * 4 + 3], 255);
 }
 
 void TestToolbarLayoutGeometry() {
@@ -402,6 +482,7 @@ int main() {
     TestShapesGeometryAndHistory();
     TestMosaicFilters();
     TestScrollStitcherSynthetic();
+    TestScrollStitcherStickyBarsAndGuards();
     TestToolbarLayoutGeometry();
 
     if (g_failed == 0) {

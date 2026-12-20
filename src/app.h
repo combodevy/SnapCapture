@@ -33,6 +33,7 @@ constexpr const wchar_t* kMainWindowClass     = L"CaptureToolMainClass";
 constexpr const wchar_t* kOverlayWindowClass  = L"CaptureToolOverlayClass";
 constexpr const wchar_t* kSettingsWindowClass = L"CaptureToolSettingsClass";
 constexpr const wchar_t* kLongPanelClass      = L"CaptureToolLongPanelClass";
+constexpr const wchar_t* kLongFrameClass      = L"CaptureToolLongFrameClass";
 constexpr const wchar_t* kPinWindowClass      = L"CaptureToolPinWindowClass";
 
 #ifndef WDA_EXCLUDEFROMCAPTURE

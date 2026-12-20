@@ -13,12 +13,20 @@
 
 namespace snap {
 
+ScrollCaptureSession* ScrollCaptureSession::s_hookOwner_ = nullptr;
+
 namespace {
 
 constexpr UINT_PTR kTimerPoll = 1;
-constexpr UINT_PTR kTimerAnim = 2;
+constexpr UINT_PTR kTimerAutoScroll = 2;
+constexpr UINT_PTR kTimerFlash = 3;
+
+constexpr UINT WM_APP_FINISH = WM_APP + 11;
+constexpr UINT WM_APP_CANCEL = WM_APP + 12;
+constexpr UINT WM_APP_RESTART = WM_APP + 13;
 
 void ExcludeWindowFromCapture(HWND hWnd) {
+    if (!hWnd) return;
     HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
     if (!hUser32) return;
     using PfnSetAff = BOOL(WINAPI*)(HWND, DWORD);
@@ -28,32 +36,139 @@ void ExcludeWindowFromCapture(HWND hWnd) {
     if (fn) fn(hWnd, WDA_EXCLUDEFROMCAPTURE);
 }
 
-} // namespace
+void DrawButtonBox(Gdiplus::Graphics& g, const RECT& r, Gdiplus::Color fill, Gdiplus::Color border,
+                   const wchar_t* text, Gdiplus::Font* font, Gdiplus::Color textCol, UINT dpi) {
+    using namespace Gdiplus;
+    REAL x = static_cast<REAL>(r.left);
+    REAL y = static_cast<REAL>(r.top);
+    REAL w = static_cast<REAL>(r.right - r.left);
+    REAL h = static_cast<REAL>(r.bottom - r.top);
+    REAL rad = DpiScaleF(6.0f, dpi);
 
-RECT ScrollCaptureSession::DoneButtonRect() const {
-    int pad = DpiScale(12, dpi_);
-    int btnW = DpiScale(92, dpi_);
-    int btnH = DpiScale(34, dpi_);
-    int by = panelH_ - btnH - pad;
-    return RECT{ panelW_ - btnW - pad, by, panelW_ - pad, by + btnH };
+    SolidBrush bg(fill);
+    FillRoundedRectangle(g, &bg, x, y, w, h, rad);
+    if (border.GetA() > 0) {
+        Pen rim(border, 1.0f);
+        DrawRoundedRectangle(g, &rim, x, y, w, h, rad);
+    }
+    StringFormat sf;
+    sf.SetAlignment(StringAlignmentCenter);
+    sf.SetLineAlignment(StringAlignmentCenter);
+    SolidBrush fg(textCol);
+    g.DrawString(text, -1, font, RectF(x, y, w, h), &sf, &fg);
 }
 
-RECT ScrollCaptureSession::CancelButtonRect() const {
-    int pad = DpiScale(12, dpi_);
-    int gap = DpiScale(10, dpi_);
-    int btnW = DpiScale(92, dpi_);
-    int btnH = DpiScale(34, dpi_);
-    int by = panelH_ - btnH - pad;
-    int right = panelW_ - btnW - pad - gap;
-    return RECT{ right - btnW, by, right, by + btnH };
+} // namespace
+
+// ---------- Layout Geometry ----------
+
+RECT ScrollCaptureSession::HeaderRect() const {
+    return RECT{ 0, 0, panelW_, DpiScale(60, dpi_) };
 }
 
 RECT ScrollCaptureSession::PreviewAreaRect() const {
     int pad = DpiScale(12, dpi_);
-    int top = DpiScale(58, dpi_);
-    int bottomPad = DpiScale(58, dpi_);
-    return RECT{ pad, top, panelW_ - pad, panelH_ - bottomPad };
+    int top = DpiScale(62, dpi_);
+    int bottomChrome = DpiScale(94, dpi_); // 2 button rows + spacing + padding
+    return RECT{ pad, top, panelW_ - pad, std::max(top + DpiScale(80, dpi_), panelH_ - bottomChrome) };
 }
+
+RECT ScrollCaptureSession::ViewModePillRect() const {
+    RECT pv = PreviewAreaRect();
+    int pw = DpiScale(64, dpi_);
+    int ph = DpiScale(22, dpi_);
+    int m = DpiScale(6, dpi_);
+    return RECT{ pv.right - pw - m, pv.top + m, pv.right - m, pv.top + m + ph };
+}
+
+RECT ScrollCaptureSession::AutoScrollButtonRect() const {
+    int pad = DpiScale(12, dpi_);
+    int gap = DpiScale(6, dpi_);
+    int rowH = DpiScale(30, dpi_);
+    int row2H = DpiScale(34, dpi_);
+    int y = panelH_ - pad - row2H - DpiScale(8, dpi_) - rowH;
+    int availW = panelW_ - pad * 2;
+    int w1 = (availW - gap * 2) * 44 / 100;
+    return RECT{ pad, y, pad + w1, y + rowH };
+}
+
+RECT ScrollCaptureSession::PauseButtonRect() const {
+    RECT r1 = AutoScrollButtonRect();
+    int pad = DpiScale(12, dpi_);
+    int gap = DpiScale(6, dpi_);
+    int availW = panelW_ - pad * 2;
+    int w2 = (availW - gap * 2) * 30 / 100;
+    return RECT{ r1.right + gap, r1.top, r1.right + gap + w2, r1.bottom };
+}
+
+RECT ScrollCaptureSession::RestartButtonRect() const {
+    RECT r2 = PauseButtonRect();
+    int pad = DpiScale(12, dpi_);
+    int gap = DpiScale(6, dpi_);
+    return RECT{ r2.right + gap, r2.top, panelW_ - pad, r2.bottom };
+}
+
+RECT ScrollCaptureSession::CancelButtonRect() const {
+    int pad = DpiScale(12, dpi_);
+    int gap = DpiScale(8, dpi_);
+    int btnH = DpiScale(34, dpi_);
+    int by = panelH_ - btnH - pad;
+    int availW = panelW_ - pad * 2 - gap;
+    int cancelW = availW * 42 / 100;
+    return RECT{ pad, by, pad + cancelW, by + btnH };
+}
+
+RECT ScrollCaptureSession::DoneButtonRect() const {
+    RECT rc = CancelButtonRect();
+    int pad = DpiScale(12, dpi_);
+    int gap = DpiScale(8, dpi_);
+    return RECT{ rc.right + gap, rc.top, panelW_ - pad, rc.bottom };
+}
+
+ScrollCaptureSession::BtnId ScrollCaptureSession::HitTestButton(POINT pt) const {
+    RECT r;
+    r = ViewModePillRect();    if (PtInRect(&r, pt)) return BtnId::ViewMode;
+    r = DoneButtonRect();      if (PtInRect(&r, pt)) return BtnId::Done;
+    r = CancelButtonRect();    if (PtInRect(&r, pt)) return BtnId::Cancel;
+    r = AutoScrollButtonRect();if (PtInRect(&r, pt)) return BtnId::AutoScroll;
+    r = PauseButtonRect();     if (PtInRect(&r, pt)) return BtnId::Pause;
+    r = RestartButtonRect();   if (PtInRect(&r, pt)) return BtnId::Restart;
+    return BtnId::None;
+}
+
+float ScrollCaptureSession::ComputePreviewScale(int pvW, int pvH) const {
+    if (stitcher_.Width() <= 0 || stitcher_.TotalHeight() <= 0 || pvW <= 0 || pvH <= 0) {
+        return 1.0f;
+    }
+    int innerW = std::max(1, pvW - DpiScale(10, dpi_)); // leave slim margin for scrollbar
+    float fitW = std::min(1.0f, static_cast<float>(innerW) / static_cast<float>(stitcher_.Width()));
+    if (!previewFitAll_) {
+        return fitW;
+    }
+    float fitH = std::min(1.0f, static_cast<float>(pvH) / static_cast<float>(stitcher_.TotalHeight()));
+    return std::min(fitW, fitH);
+}
+
+int ScrollCaptureSession::MaxPreviewScrollY(int pvW, int pvH, float scale) const {
+    (void)pvW;
+    int totalDispH = static_cast<int>(std::lround(stitcher_.TotalHeight() * scale));
+    return std::max(0, totalDispH - pvH);
+}
+
+void ScrollCaptureSession::ClampPreviewScroll(int pvW, int pvH) {
+    float sc = ComputePreviewScale(pvW, pvH);
+    int maxScroll = MaxPreviewScrollY(pvW, pvH, sc);
+    if (previewFitAll_ || maxScroll == 0) {
+        previewScrollY_ = 0;
+        previewFollowTail_ = true;
+    } else if (previewFollowTail_) {
+        previewScrollY_ = maxScroll;
+    } else {
+        previewScrollY_ = std::max(0, std::min(maxScroll, previewScrollY_));
+    }
+}
+
+// ---------- Buffers & Lifecycle ----------
 
 void ScrollCaptureSession::ReleaseCaptureBuffer() {
     if (capDC_) {
@@ -83,6 +198,224 @@ void ScrollCaptureSession::ReleasePanelBuffer() {
     memW_ = memH_ = 0;
 }
 
+// ---------- Scoped Global Esc Hook ----------
+
+LRESULT CALLBACK ScrollCaptureSession::ScopedKeyHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    ScrollCaptureSession* self = s_hookOwner_;
+    if (nCode >= 0 && self && self->active_ && !self->closing_ && self->hPanel_) {
+        const auto* kbd = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+        if (kbd->vkCode == VK_ESCAPE) {
+            if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
+                self->swallowEscUp_ = true;
+                PostMessageW(self->hPanel_, WM_APP_CANCEL, 0, 0);
+                return 1;
+            }
+            if ((wParam == WM_KEYUP || wParam == WM_SYSKEYUP) && self->swallowEscUp_) {
+                self->swallowEscUp_ = false;
+                return 1;
+            }
+        }
+    }
+    return CallNextHookEx(self ? self->hEscHook_ : nullptr, nCode, wParam, lParam);
+}
+
+void ScrollCaptureSession::InstallScopedEscHook() {
+    RemoveScopedEscHook();
+    s_hookOwner_ = this;
+    swallowEscUp_ = false;
+    hEscHook_ = SetWindowsHookExW(WH_KEYBOARD_LL, ScopedKeyHookProc, g_app.hInstance, 0);
+}
+
+void ScrollCaptureSession::RemoveScopedEscHook() {
+    if (hEscHook_) {
+        UnhookWindowsHookEx(hEscHook_);
+        hEscHook_ = nullptr;
+    }
+    if (s_hookOwner_ == this) {
+        s_hookOwner_ = nullptr;
+    }
+    swallowEscUp_ = false;
+}
+
+// ---------- Click-Through Visual Capture Border Overlay ----------
+
+LRESULT CALLBACK ScrollCaptureSession::FrameWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_NCHITTEST) return HTTRANSPARENT;
+    if (msg == WM_ERASEBKGND) return 1;
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+void ScrollCaptureSession::CreateFrameOverlay() {
+    DestroyFrameOverlay();
+
+    static bool s_frameRegistered = false;
+    if (!s_frameRegistered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = FrameWndProc;
+        wc.hInstance = g_app.hInstance;
+        wc.lpszClassName = kLongFrameClass;
+        RegisterClassExW(&wc);
+        s_frameRegistered = true;
+    }
+
+    int pad = DpiScale(4, dpi_);
+    int pillH = DpiScale(26, dpi_);
+    RECT mon = GetMonitorRectForScreenRect(regionScreen_);
+
+    // Place pill above top edge if room exists, otherwise overlap top-inside (excluded from capture anyway)
+    int topExtra = (regionScreen_.top - pillH - pad >= mon.top) ? (pillH + pad) : pad;
+    frameWindowRect_ = RECT{
+        regionScreen_.left - pad,
+        regionScreen_.top - topExtra,
+        regionScreen_.right + pad,
+        regionScreen_.bottom + pad
+    };
+
+    int fw = frameWindowRect_.right - frameWindowRect_.left;
+    int fh = frameWindowRect_.bottom - frameWindowRect_.top;
+    if (fw <= 0 || fh <= 0) return;
+
+    hFrame_ = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+        kLongFrameClass,
+        L"",
+        WS_POPUP,
+        frameWindowRect_.left, frameWindowRect_.top, fw, fh,
+        nullptr, nullptr, g_app.hInstance, nullptr);
+
+    if (!hFrame_) return;
+    ExcludeWindowFromCapture(hFrame_);
+    UpdateFrameOverlayVisual();
+    ShowWindow(hFrame_, SW_SHOWNOACTIVATE);
+}
+
+void ScrollCaptureSession::DestroyFrameOverlay() {
+    if (hFrame_) {
+        HWND f = hFrame_;
+        hFrame_ = nullptr;
+        if (IsWindow(f)) DestroyWindow(f);
+    }
+}
+
+void ScrollCaptureSession::UpdateFrameOverlayVisual() {
+    if (!hFrame_ || !IsWindow(hFrame_)) return;
+    int fw = frameWindowRect_.right - frameWindowRect_.left;
+    int fh = frameWindowRect_.bottom - frameWindowRect_.top;
+    if (fw <= 0 || fh <= 0) return;
+
+    HDC hScr = GetDC(nullptr);
+    if (!hScr) return;
+    HDC memDC = CreateCompatibleDC(hScr);
+    uint8_t* bits = nullptr;
+    HBITMAP hBmp = CreateTopDownDib32(hScr, fw, fh, &bits);
+    if (!memDC || !hBmp || !bits) {
+        if (memDC) DeleteDC(memDC);
+        if (hBmp) DeleteObject(hBmp);
+        ReleaseDC(nullptr, hScr);
+        return;
+    }
+
+    // Clear completely transparent (premultiplied ARGB 0,0,0,0 -> click-through hole!)
+    std::memset(bits, 0, static_cast<size_t>(fw) * static_cast<size_t>(fh) * 4);
+    HGDIOBJ old = SelectObject(memDC, hBmp);
+
+    {
+        using namespace Gdiplus;
+        Graphics g(memDC);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+
+        int bx = regionScreen_.left - frameWindowRect_.left;
+        int by = regionScreen_.top - frameWindowRect_.top;
+        int bw = regionScreen_.right - regionScreen_.left;
+        int bh = regionScreen_.bottom - regionScreen_.top;
+        float stroke = DpiScaleF(2.5f, dpi_);
+
+        Color frameCol(240, 0, 174, 255); // Default brand blue
+        const wchar_t* stateLabel = L"滚动截屏中";
+        if (paused_) {
+            frameCol = Color(240, 245, 166, 35);
+            stateLabel = L"已暂停";
+        } else if (lastStep_.status == ScrollStitcher::StepStatus::TooFast && stitcher_.TooFastCount() >= 2) {
+            frameCol = Color(240, 245, 166, 35);
+            stateLabel = L"滚动过快";
+        } else if (borderFlashActive_) {
+            frameCol = Color(250, 46, 204, 113);
+            stateLabel = autoScrolling_ ? L"自动滚动拼接中" : L"拼接中";
+        } else if (autoScrolling_) {
+            frameCol = Color(245, 0, 212, 255);
+            stateLabel = L"自动滚动中";
+        }
+
+        // Crisp outer glow + solid colored border around regionScreen_
+        // (flush monitor edges draw slightly inward so maximized/fullscreen borders stay 100% visible!)
+        RECT mon = GetMonitorRectForScreenRect(regionScreen_);
+        float x1 = static_cast<float>(bx) - stroke * 0.5f;
+        float y1 = static_cast<float>(by) - stroke * 0.5f;
+        float x2 = static_cast<float>(bx + bw) + stroke * 0.5f;
+        float y2 = static_cast<float>(by + bh) + stroke * 0.5f;
+        if (regionScreen_.left <= mon.left + 2)     x1 = static_cast<float>(bx) + stroke * 0.6f;
+        if (regionScreen_.top <= mon.top + 2)       y1 = static_cast<float>(by) + stroke * 0.6f;
+        if (regionScreen_.right >= mon.right - 2)   x2 = static_cast<float>(bx + bw) - stroke * 0.6f;
+        if (regionScreen_.bottom >= mon.bottom - 2) y2 = static_cast<float>(by + bh) - stroke * 0.6f;
+
+        Pen glowPen(Color(75, frameCol.GetR(), frameCol.GetG(), frameCol.GetB()), stroke + 2.0f);
+        g.DrawRectangle(&glowPen, x1, y1, std::max(4.0f, x2 - x1), std::max(4.0f, y2 - y1));
+
+        Pen mainPen(frameCol, stroke);
+        g.DrawRectangle(&mainPen, x1, y1, std::max(4.0f, x2 - x1), std::max(4.0f, y2 - y1));
+
+        // Compact status pill at top-left of frame
+        std::wstring pillText = std::wstring(stateLabel) + L"  " +
+                                std::to_wstring(stitcher_.Width()) + L" × " +
+                                std::to_wstring(stitcher_.TotalHeight()) + L"  |  Esc取消";
+        Font* f = FontCache::Instance().Get(L"Microsoft YaHei", DpiScaleF(11.5f, dpi_), FontStyleBold, UnitPixel);
+        RectF tb;
+        g.MeasureString(pillText.c_str(), -1, f, PointF(0, 0), &tb);
+        REAL pw = std::min(static_cast<REAL>(fw - 8), tb.Width + DpiScaleF(22.0f, dpi_));
+        REAL ph = DpiScaleF(22.0f, dpi_);
+        REAL px = static_cast<REAL>(std::max(2, bx));
+        REAL py = (by >= static_cast<int>(ph) + 4) ? (by - ph - 3.0f) : (by + 4.0f);
+
+        SolidBrush pillBg(Color(225, 18, 20, 26));
+        FillRoundedRectangle(g, &pillBg, px, py, pw, ph, ph * 0.5f);
+        Pen pillRim(frameCol, 1.2f);
+        DrawRoundedRectangle(g, &pillRim, px, py, pw, ph, ph * 0.5f);
+
+        // Status dot inside pill
+        REAL dotR = DpiScaleF(3.5f, dpi_);
+        SolidBrush dotBrush(frameCol);
+        g.FillEllipse(&dotBrush, px + DpiScaleF(8.0f, dpi_), py + ph * 0.5f - dotR, dotR * 2.0f, dotR * 2.0f);
+
+        StringFormat sf;
+        sf.SetAlignment(StringAlignmentNear);
+        sf.SetLineAlignment(StringAlignmentCenter);
+        sf.SetTrimming(StringTrimmingEllipsisCharacter);
+        sf.SetFormatFlags(StringFormatFlagsNoWrap);
+        SolidBrush fg(Color(255, 245, 246, 250));
+        g.DrawString(pillText.c_str(), -1, f,
+                     RectF(px + DpiScaleF(18.0f, dpi_), py, std::max(10.0f, pw - DpiScaleF(22.0f, dpi_)), ph),
+                     &sf, &fg);
+    }
+
+    POINT dstPos{ frameWindowRect_.left, frameWindowRect_.top };
+    SIZE sz{ fw, fh };
+    POINT srcPos{ 0, 0 };
+    BLENDFUNCTION bf{};
+    bf.BlendOp = AC_SRC_OVER;
+    bf.SourceConstantAlpha = 255;
+    bf.AlphaFormat = AC_SRC_ALPHA;
+    UpdateLayeredWindow(hFrame_, hScr, &dstPos, &sz, memDC, &srcPos, 0, &bf, ULW_ALPHA);
+
+    SelectObject(memDC, old);
+    DeleteObject(hBmp);
+    DeleteDC(memDC);
+    ReleaseDC(nullptr, hScr);
+}
+
+// ---------- Session Start ----------
+
 bool ScrollCaptureSession::Start(const RECT& regionScreen,
                                  const uint8_t* initialRegionBgra, int initialStride,
                                  int virtualScreenX, int virtualScreenY,
@@ -92,7 +425,7 @@ bool ScrollCaptureSession::Start(const RECT& regionScreen,
 
     int rw = regionScreen.right - regionScreen.left;
     int rh = regionScreen.bottom - regionScreen.top;
-    if (rw < 60 || rh < 60 || !initialRegionBgra) return false;
+    if (rw < 40 || rh < 40 || !initialRegionBgra) return false;
 
     if (!stitcher_.Init(rw, rh, initialRegionBgra, initialStride)) {
         return false;
@@ -105,6 +438,10 @@ bool ScrollCaptureSession::Start(const RECT& regionScreen,
 
     // Allocate persistent capture DIBSection once for the entire session
     HDC hScr = GetDC(nullptr);
+    if (!hScr) {
+        stitcher_.Reset();
+        return false;
+    }
     capDC_ = CreateCompatibleDC(hScr);
     capBmp_ = CreateTopDownDib32(hScr, rw, rh, &capBgra_);
     ReleaseDC(nullptr, hScr);
@@ -127,21 +464,34 @@ bool ScrollCaptureSession::Start(const RECT& regionScreen,
         s_registered = true;
     }
 
-    // Place panel cleanly outside the capture region on the same monitor if possible
     RECT monRc = GetMonitorRectForScreenRect(regionScreen);
-    int monW = monRc.right - monRc.left;
     int monH = monRc.bottom - monRc.top;
 
-    int maxPreviewH = std::max(DpiScale(180, dpi_), std::min(DpiScale(480, dpi_), monH - DpiScale(180, dpi_)));
-    int previewH = std::max(DpiScale(120, dpi_), std::min(rh, maxPreviewH));
-    panelW_ = DpiScale(320, dpi_);
-    panelH_ = previewH + DpiScale(116, dpi_);
-    panelScale_ = -1.0f;
-    hoveredBtn_ = 0;
-    lastStep_ = {};
-    animTimerActive_ = false;
+    int maxPreviewH = std::max(DpiScale(200, dpi_), std::min(DpiScale(460, dpi_), monH - DpiScale(220, dpi_)));
+    int previewH = std::max(DpiScale(180, dpi_), std::min(rh, maxPreviewH));
+    panelW_ = DpiScale(344, dpi_);
+    panelH_ = previewH + DpiScale(156, dpi_);
 
-    int margin = DpiScale(12, dpi_);
+    hoveredBtn_ = BtnId::None;
+    previewFitAll_ = false;
+    previewFollowTail_ = true;
+    previewScrollY_ = 0;
+    paused_ = false;
+    autoScrolling_ = false;
+    autoArmed_ = false;
+    autoStallTicks_ = 0;
+    autoMovedTicks_ = 0;
+    lastStitchTick_ = 0;
+    borderFlashActive_ = false;
+    statusOverride_.clear();
+    statusOverrideExpireTick_ = 0;
+    lastDisplayedStallState_ = 0;
+    lastStep_ = {};
+    closing_ = false;
+    inModalMove_ = false;
+
+    // Place panel cleanly outside the capture region on the same monitor if possible
+    int margin = DpiScale(14, dpi_);
     int px = 0, py = 0;
     if (regionScreen.right + margin + panelW_ <= monRc.right) {
         px = regionScreen.right + margin;
@@ -160,10 +510,8 @@ bool ScrollCaptureSession::Start(const RECT& regionScreen,
         px = std::max(static_cast<int>(monRc.left) + margin,
                       std::min(static_cast<int>(regionScreen.left), static_cast<int>(monRc.right) - panelW_ - margin));
     } else {
-        int sx = virtualScreenX, sy = virtualScreenY, sw = virtualScreenW, sh = virtualScreenH;
-        px = std::min(static_cast<int>(monRc.right) - panelW_ - margin, sx + sw - panelW_ - margin);
-        py = std::min(static_cast<int>(monRc.bottom) - panelH_ - margin, sy + sh - panelH_ - margin);
-        (void)monW;
+        px = std::min(static_cast<int>(monRc.right) - panelW_ - margin, virtualScreenX + virtualScreenW - panelW_ - margin);
+        py = std::min(static_cast<int>(monRc.bottom) - panelH_ - margin, virtualScreenY + virtualScreenH - panelH_ - margin);
     }
 
     active_ = true;
@@ -183,14 +531,151 @@ bool ScrollCaptureSession::Start(const RECT& regionScreen,
     }
 
     ExcludeWindowFromCapture(hPanel_);
+    CreateFrameOverlay();
+    InstallScopedEscHook();
+
     ShowWindow(hPanel_, SW_SHOWNOACTIVATE);
-    pollMs_ = 90;
+    pollMs_ = 85;
     SetTimer(hPanel_, kTimerPoll, static_cast<UINT>(pollMs_), nullptr);
     return true;
 }
 
+void ScrollCaptureSession::BringToFront() {
+    if (!active_ || !hPanel_ || !IsWindow(hPanel_)) return;
+    SetWindowPos(hPanel_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    if (hFrame_ && IsWindow(hFrame_)) {
+        SetWindowPos(hFrame_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    statusOverride_ = L"长截屏进行中，完成后点击「完成」或按 Esc 取消";
+    statusOverrideExpireTick_ = GetTickCount() + 2000;
+    InvalidateRect(hPanel_, nullptr, FALSE);
+}
+
+// ---------- Controls: Auto-Scroll, Pause, Restart ----------
+
+void ScrollCaptureSession::ToggleAutoScroll() {
+    if (!active_ || closing_) return;
+    if (autoScrolling_) {
+        StopAutoScroll(L"已停止自动滚动，可继续手动滚动");
+        return;
+    }
+    if (paused_) {
+        paused_ = false;
+    }
+    autoScrolling_ = true;
+    autoArmed_ = false; // Wait until click's mouse button is released before arming cursor/click detection
+    autoStallTicks_ = 0;
+    autoMovedTicks_ = 0;
+
+    statusOverride_ = L"正在自动滚动，移动鼠标或点击即可随时接管";
+    statusOverrideExpireTick_ = GetTickCount() + 2600;
+    if (hPanel_) {
+        SetTimer(hPanel_, kTimerAutoScroll, 230, nullptr);
+        InvalidateRect(hPanel_, nullptr, FALSE);
+    }
+    UpdateFrameOverlayVisual();
+}
+
+void ScrollCaptureSession::StopAutoScroll(const wchar_t* reasonBanner) {
+    if (!autoScrolling_) return;
+    autoScrolling_ = false;
+    autoArmed_ = false;
+    autoStallTicks_ = 0;
+    if (hPanel_) KillTimer(hPanel_, kTimerAutoScroll);
+    if (reasonBanner && reasonBanner[0]) {
+        statusOverride_ = reasonBanner;
+        statusOverrideExpireTick_ = GetTickCount() + 2400;
+    }
+    if (hPanel_) InvalidateRect(hPanel_, nullptr, FALSE);
+    UpdateFrameOverlayVisual();
+}
+
+void ScrollCaptureSession::AutoScrollTick() {
+    if (!active_ || closing_ || !autoScrolling_ || paused_) return;
+
+    if (!autoArmed_) {
+        // Wait cleanly for user to release the button click that activated Auto-Scroll
+        if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) return;
+        int rw = regionScreen_.right - regionScreen_.left;
+        int rh = regionScreen_.bottom - regionScreen_.top;
+        autoCursorExpected_.x = regionScreen_.left + std::max(12, rw / 2);
+        autoCursorExpected_.y = regionScreen_.top + std::max(12, rh / 2);
+        SetCursorPos(autoCursorExpected_.x, autoCursorExpected_.y);
+        GetCursorPos(&autoCursorExpected_);
+        autoArmed_ = true;
+    }
+
+    // Immediately yield control if user moves mouse or presses any mouse button!
+    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
+        (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0 ||
+        (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0) {
+        StopAutoScroll(L"检测到手动点击，已暂停自动滚动");
+        return;
+    }
+
+    POINT cur{};
+    GetCursorPos(&cur);
+    if (std::abs(cur.x - autoCursorExpected_.x) > 28 ||
+        std::abs(cur.y - autoCursorExpected_.y) > 28) {
+        StopAutoScroll(L"检测到鼠标移动，已切换回手动滚动");
+        return;
+    }
+
+    // Check if we've reached the bottom (stalled for ~1.8 seconds after dispatching scrolls)
+    if (autoMovedTicks_ >= 2 && autoStallTicks_ >= 8) {
+        StopAutoScroll(L"似乎已到底部，自动滚动已停止");
+        return;
+    }
+
+    // Dispatch smooth downward mouse wheel input
+    INPUT inp{};
+    inp.type = INPUT_MOUSE;
+    inp.mi.dwFlags = MOUSEEVENTF_WHEEL;
+    inp.mi.mouseData = static_cast<DWORD>(-2 * WHEEL_DELTA);
+    SendInput(1, &inp, sizeof(inp));
+    ++autoMovedTicks_;
+    ++autoStallTicks_;
+}
+
+void ScrollCaptureSession::TogglePause() {
+    if (!active_ || closing_) return;
+    if (autoScrolling_) StopAutoScroll();
+    paused_ = !paused_;
+    statusOverride_ = paused_ ? L"已暂停拼接，可自由操作页面后点击继续" : L"已恢复拼接，向下滚动继续";
+    statusOverrideExpireTick_ = GetTickCount() + 2000;
+    UpdateFrameOverlayVisual();
+    if (hPanel_) InvalidateRect(hPanel_, nullptr, FALSE);
+}
+
+void ScrollCaptureSession::RestartCapture() {
+    if (!active_ || closing_ || !capDC_ || !capBgra_) return;
+    if (autoScrolling_) StopAutoScroll();
+    paused_ = false;
+
+    int rw = regionScreen_.right - regionScreen_.left;
+    int rh = regionScreen_.bottom - regionScreen_.top;
+    HDC hScr = GetDC(nullptr);
+    if (hScr) {
+        BitBlt(capDC_, 0, 0, rw, rh, hScr, regionScreen_.left, regionScreen_.top, SRCCOPY);
+        GdiFlush();
+        ReleaseDC(nullptr, hScr);
+        stitcher_.Init(rw, rh, capBgra_, rw * 4);
+    }
+
+    previewFollowTail_ = true;
+    previewScrollY_ = 0;
+    lastStep_ = {};
+    lastDisplayedStallState_ = 0;
+    statusOverride_ = L"已清空并重新开始捕获当前画面";
+    statusOverrideExpireTick_ = GetTickCount() + 2000;
+    UpdateFrameOverlayVisual();
+    if (hPanel_) InvalidateRect(hPanel_, nullptr, FALSE);
+}
+
+// ---------- Polling & Stitching ----------
+
 void ScrollCaptureSession::PollStep() {
-    if (!active_ || !capDC_ || !capBgra_) return;
+    if (!active_ || closing_ || paused_ || !capDC_ || !capBgra_) return;
 
     int rw = regionScreen_.right - regionScreen_.left;
     int rh = regionScreen_.bottom - regionScreen_.top;
@@ -200,61 +685,128 @@ void ScrollCaptureSession::PollStep() {
     GdiFlush();
     ReleaseDC(nullptr, hScr);
 
-    lastStep_ = stitcher_.FeedFrame(capBgra_, rw * 4);
+    ScrollStitcher::StepResult step = stitcher_.FeedFrame(capBgra_, rw * 4);
+    lastStep_ = step;
 
-    if (lastStep_.reachedLimit) {
-        Finish();
+    if (step.reachedLimit) {
+        StopAutoScroll();
+        statusOverride_ = L"已达到长图安全高度上限，正在生成预览…";
+        statusOverrideExpireTick_ = GetTickCount() + 2000;
+        if (hPanel_) InvalidateRect(hPanel_, nullptr, FALSE);
+        RequestFinish();
         return;
     }
 
-    // Adaptive polling: speed up to 50ms when relay detects fast scrolling, relax to 90ms otherwise
-    int wantPoll = (lastStep_.diagPath == 2) ? 50 : 90;
+    // Adaptive polling: 50ms while actively scrolling/stitching, 90ms ready, 140ms when idle for ~2s
+    int wantPoll = 90;
+    if (step.status == ScrollStitcher::StepStatus::Stitched ||
+        step.status == ScrollStitcher::StepStatus::TooFast) {
+        wantPoll = 50;
+    } else if (stitcher_.StallCount() >= 20 && !autoScrolling_) {
+        wantPoll = 140;
+    }
     if (wantPoll != pollMs_ && hPanel_) {
         pollMs_ = wantPoll;
         SetTimer(hPanel_, kTimerPoll, static_cast<UINT>(pollMs_), nullptr);
     }
 
-    if (hPanel_) {
-        if (lastStep_.appended && !animTimerActive_) {
-            animTimerActive_ = true;
-            SetTimer(hPanel_, kTimerAnim, 16, nullptr);
+    bool needPanelRepaint = false;
+    bool needFrameRepaint = false;
+
+    if (step.appended) {
+        autoStallTicks_ = 0;
+        lastStitchTick_ = GetTickCount();
+        if (!borderFlashActive_) {
+            borderFlashActive_ = true;
+            if (hPanel_) SetTimer(hPanel_, kTimerFlash, 420, nullptr);
         }
-        InvalidateRect(hPanel_, nullptr, FALSE);
+        RECT pv = PreviewAreaRect();
+        ClampPreviewScroll(pv.right - pv.left, pv.bottom - pv.top);
+        needPanelRepaint = true;
+        needFrameRepaint = true;
+    } else {
+        // Only repaint when visible status transitions (eliminates 11Hz wasted idle GDI+ repaints!)
+        int curStallState = 0;
+        if (step.status == ScrollStitcher::StepStatus::TooFast && stitcher_.TooFastCount() >= 2) {
+            curStallState = 2; // too fast warning
+        } else if (stitcher_.StallCount() >= 26 && stitcher_.StitchedFrames() > 0) {
+            curStallState = 1; // likely reached bottom
+        } else if (!statusOverride_.empty() && GetTickCount() >= statusOverrideExpireTick_) {
+            statusOverride_.clear();
+            needPanelRepaint = true;
+        }
+        if (curStallState != lastDisplayedStallState_) {
+            lastDisplayedStallState_ = curStallState;
+            needPanelRepaint = true;
+            needFrameRepaint = true;
+        }
+    }
+
+    if (needFrameRepaint) UpdateFrameOverlayVisual();
+    if (needPanelRepaint && hPanel_) InvalidateRect(hPanel_, nullptr, FALSE);
+}
+
+// ---------- Deferred / Safe Finish & Cancel ----------
+
+void ScrollCaptureSession::RequestFinish() {
+    if (!active_ || closing_) return;
+    closing_ = true;
+    if (hPanel_ && IsWindow(hPanel_)) {
+        PostMessageW(hPanel_, WM_APP_FINISH, 0, 0);
+    } else {
+        Finish();
+    }
+}
+
+void ScrollCaptureSession::RequestCancel() {
+    if (!active_ || closing_) return;
+    closing_ = true;
+    if (hPanel_ && IsWindow(hPanel_)) {
+        PostMessageW(hPanel_, WM_APP_CANCEL, 0, 0);
+    } else {
+        Cancel();
     }
 }
 
 void ScrollCaptureSession::Finish() {
     if (!active_) return;
     active_ = false;
+    closing_ = true;
+    autoScrolling_ = false;
+
+    RemoveScopedEscHook();
+    DestroyFrameOverlay();
 
     if (hPanel_) {
         KillTimer(hPanel_, kTimerPoll);
-        KillTimer(hPanel_, kTimerAnim);
-        animTimerActive_ = false;
+        KillTimer(hPanel_, kTimerAutoScroll);
+        KillTimer(hPanel_, kTimerFlash);
         HWND panel = hPanel_;
         hPanel_ = nullptr;
-        DestroyWindow(panel);
+        if (IsWindow(panel)) DestroyWindow(panel);
     }
     ReleaseCaptureBuffer();
+    ReleasePanelBuffer();
 
-    std::vector<uint8_t> finalBgra;
-    int finalW = 0, finalH = 0;
+    // Zero-extra-copy output directly into a single 32bpp top-down DIBSection!
+    int finalW = stitcher_.Width();
+    int finalH = stitcher_.TotalHeight();
     HBITMAP finalBmp = nullptr;
-    if (stitcher_.ConsumeIntoBuffer(finalBgra, finalW, finalH)) {
+    if (finalW > 0 && finalH > 0 && stitcher_.StripCount() > 0) {
         HDC hScr = GetDC(nullptr);
-        uint8_t* dstBits = nullptr;
-        finalBmp = CreateTopDownDib32(hScr, finalW, finalH, &dstBits);
-        ReleaseDC(nullptr, hScr);
-        if (finalBmp && dstBits) {
-            std::memcpy(dstBits, finalBgra.data(), finalBgra.size());
-            // Ensure fully opaque alpha
-            size_t pixels = static_cast<size_t>(finalW) * static_cast<size_t>(finalH);
-            for (size_t i = 0; i < pixels; ++i) {
-                dstBits[i * 4 + 3] = 255;
+        if (hScr) {
+            uint8_t* dstBits = nullptr;
+            finalBmp = CreateTopDownDib32(hScr, finalW, finalH, &dstBits);
+            ReleaseDC(nullptr, hScr);
+            if (finalBmp && dstBits) {
+                if (!stitcher_.ConsumeIntoDib(dstBits, finalW * 4, finalW, finalH)) {
+                    DeleteObject(finalBmp);
+                    finalBmp = nullptr;
+                }
+            } else if (finalBmp) {
+                DeleteObject(finalBmp);
+                finalBmp = nullptr;
             }
-        } else if (finalBmp) {
-            DeleteObject(finalBmp);
-            finalBmp = nullptr;
         }
     }
     stitcher_.Reset();
@@ -274,13 +826,17 @@ void ScrollCaptureSession::Cancel() {
 
 void ScrollCaptureSession::CancelSilent() {
     active_ = false;
+    closing_ = false;
+    autoScrolling_ = false;
+    RemoveScopedEscHook();
+    DestroyFrameOverlay();
     if (hPanel_) {
         KillTimer(hPanel_, kTimerPoll);
-        KillTimer(hPanel_, kTimerAnim);
-        animTimerActive_ = false;
+        KillTimer(hPanel_, kTimerAutoScroll);
+        KillTimer(hPanel_, kTimerFlash);
         HWND panel = hPanel_;
         hPanel_ = nullptr;
-        DestroyWindow(panel);
+        if (IsWindow(panel)) DestroyWindow(panel);
     }
     ReleaseCaptureBuffer();
     ReleasePanelBuffer();
@@ -288,6 +844,8 @@ void ScrollCaptureSession::CancelSilent() {
     onComplete_ = nullptr;
     onCancel_ = nullptr;
 }
+
+// ---------- Panel Painting ----------
 
 void ScrollCaptureSession::PaintPanel(HWND hWnd, HDC hdc) {
     RECT rc{};
@@ -300,6 +858,10 @@ void ScrollCaptureSession::PaintPanel(HWND hWnd, HDC hdc) {
         ReleasePanelBuffer();
         memDC_ = CreateCompatibleDC(hdc);
         memBmp_ = CreateCompatibleBitmap(hdc, w, h);
+        if (!memDC_ || !memBmp_) {
+            ReleasePanelBuffer();
+            return;
+        }
         oldMemBmp_ = SelectObject(memDC_, memBmp_);
         memW_ = w;
         memH_ = h;
@@ -308,150 +870,221 @@ void ScrollCaptureSession::PaintPanel(HWND hWnd, HDC hdc) {
     RECT pv = PreviewAreaRect();
     int pvW = pv.right - pv.left;
     int pvH = pv.bottom - pv.top;
+    ClampPreviewScroll(pvW, pvH);
+    float scale = ComputePreviewScale(pvW, pvH);
 
-    // Step smooth scale animation cleanly with proper <= 1.0f clamping (fixes CPU busy-loop bug!)
-    float clampedTarget = 1.0f;
-    if (stitcher_.Width() > 0 && stitcher_.TotalHeight() > 0 && pvW > 0 && pvH > 0) {
-        clampedTarget = std::min(1.0f, std::min(
-            static_cast<float>(pvW) / static_cast<float>(stitcher_.Width()),
-            static_cast<float>(pvH) / static_cast<float>(stitcher_.TotalHeight())));
-        if (panelScale_ < 0.0f) panelScale_ = clampedTarget;
-        panelScale_ += (clampedTarget - panelScale_) * 0.24f;
-        if (std::fabs(clampedTarget - panelScale_) < 0.002f) {
-            panelScale_ = clampedTarget;
-            if (animTimerActive_) {
-                KillTimer(hWnd, kTimerAnim);
-                animTimerActive_ = false;
-            }
-        }
-    }
-
-    // Background + chrome via GDI+
+    // 1. Panel chrome & header via GDI+
     {
         using namespace Gdiplus;
         Graphics g(memDC_);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
 
-        SolidBrush bg(Color(255, 24, 24, 28));
+        SolidBrush bg(Color(255, 24, 25, 30));
         g.FillRectangle(&bg, 0, 0, w, h);
-        Pen outerBorder(Color(255, 62, 62, 70), 1.0f);
+
+        // Subtle header divider & outer border
+        SolidBrush headerBg(Color(255, 30, 31, 38));
+        g.FillRectangle(&headerBg, 1, 1, w - 2, DpiScale(58, dpi_));
+        Pen divPen(Color(255, 48, 50, 60), 1.0f);
+        g.DrawLine(&divPen, 1, DpiScale(58, dpi_), w - 2, DpiScale(58, dpi_));
+        Pen outerBorder(Color(255, 66, 68, 78), 1.0f);
         g.DrawRectangle(&outerBorder, 0, 0, w - 1, h - 1);
 
         int pad = DpiScale(12, dpi_);
-        Font* titleFont = FontCache::Instance().Get(L"Microsoft YaHei", DpiScaleF(14.5f, dpi_), FontStyleBold, UnitPixel);
-        SolidBrush white(Color(255, 242, 242, 246));
-        g.DrawString(L"滚动截屏", -1, titleFont,
-                     RectF(static_cast<REAL>(pad), DpiScaleF(8.0f, dpi_), DpiScaleF(140.0f, dpi_), DpiScaleF(24.0f, dpi_)),
+
+        // Live status indicator dot
+        Color dotCol(255, 0, 174, 255);
+        if (paused_) dotCol = Color(255, 245, 166, 35);
+        else if (lastStep_.status == ScrollStitcher::StepStatus::TooFast && stitcher_.TooFastCount() >= 2)
+            dotCol = Color(255, 245, 166, 35);
+        else if (borderFlashActive_) dotCol = Color(255, 46, 204, 113);
+        else if (autoScrolling_) dotCol = Color(255, 0, 212, 255);
+
+        REAL dotSz = DpiScaleF(8.0f, dpi_);
+        SolidBrush dotBrush(dotCol);
+        g.FillEllipse(&dotBrush, static_cast<REAL>(pad), DpiScaleF(16.0f, dpi_), dotSz, dotSz);
+
+        Font* titleFont = FontCache::Instance().Get(L"Microsoft YaHei", DpiScaleF(14.0f, dpi_), FontStyleBold, UnitPixel);
+        SolidBrush white(Color(255, 244, 245, 250));
+        g.DrawString(L"滚动长截屏", -1, titleFont,
+                     RectF(static_cast<REAL>(pad) + DpiScaleF(14.0f, dpi_), DpiScaleF(9.0f, dpi_),
+                           DpiScaleF(120.0f, dpi_), DpiScaleF(22.0f, dpi_)),
                      nullptr, &white);
 
+        // Live dimension badge (W x H px)
         Font* statFont = FontCache::Instance().Get(L"Segoe UI", DpiScaleF(12.5f, dpi_), FontStyleBold, UnitPixel);
-        SolidBrush accentBrush(Color(255, 0, 174, 255));
-        std::wstring stat = std::to_wstring(stitcher_.Width()) + L" × " + std::to_wstring(stitcher_.TotalHeight());
+        SolidBrush accentBrush(Color(255, 0, 186, 255));
+        std::wstring stat = std::to_wstring(stitcher_.Width()) + L" × " + std::to_wstring(stitcher_.TotalHeight()) + L" px";
         StringFormat sfR;
         sfR.SetAlignment(StringAlignmentFar);
         sfR.SetLineAlignment(StringAlignmentCenter);
         g.DrawString(stat.c_str(), -1, statFont,
-                     RectF(static_cast<REAL>(w) - DpiScaleF(150.0f, dpi_), DpiScaleF(8.0f, dpi_),
-                           DpiScaleF(138.0f, dpi_), DpiScaleF(24.0f, dpi_)),
+                     RectF(static_cast<REAL>(w) - DpiScaleF(170.0f, dpi_), DpiScaleF(9.0f, dpi_),
+                           DpiScaleF(158.0f, dpi_), DpiScaleF(22.0f, dpi_)),
                      &sfR, &accentBrush);
 
-        Font* hintFont = FontCache::Instance().Get(L"Microsoft YaHei", DpiScaleF(11.5f, dpi_), FontStyleRegular, UnitPixel);
-        SolidBrush hintBrush(Color(255, 156, 156, 166));
-        const wchar_t* hint = (stitcher_.StallCount() >= 25)
-            ? L"似乎已到底部，点击完成即可"
-            : L"在页面中向下滚动即可自动拼接";
-        g.DrawString(hint, -1, hintFont,
-                     RectF(static_cast<REAL>(pad), DpiScaleF(33.0f, dpi_), static_cast<REAL>(w - pad * 2), DpiScaleF(20.0f, dpi_)),
-                     nullptr, &hintBrush);
+        // Status subtitle line
+        Font* hintFont = FontCache::Instance().Get(L"Microsoft YaHei", DpiScaleF(11.0f, dpi_), FontStyleRegular, UnitPixel);
+        std::wstring hint;
+        Color hintCol(255, 162, 166, 178);
+        if (!statusOverride_.empty() && GetTickCount() < statusOverrideExpireTick_) {
+            hint = statusOverride_;
+            hintCol = Color(255, 224, 232, 245);
+        } else if (paused_) {
+            hint = L"已暂停拼接，点击「继续」恢复";
+            hintCol = Color(255, 245, 184, 72);
+        } else if (lastStep_.status == ScrollStitcher::StepStatus::TooFast && stitcher_.TooFastCount() >= 2) {
+            hint = L"滚动过快未能对齐，请稍慢回拉一点";
+            hintCol = Color(255, 245, 184, 72);
+        } else if (autoScrolling_) {
+            hint = L"自动滚动拼接中… 移开鼠标或点击随时接管";
+            hintCol = Color(255, 96, 224, 255);
+        } else if (stitcher_.StallCount() >= 26 && stitcher_.StitchedFrames() > 0) {
+            hint = L"似乎已到底部，点击「完成」即可保存/复制";
+            hintCol = Color(255, 92, 224, 150);
+        } else {
+            hint = L"向下滚动页面自动拼接，或点击下方「自动滚动」";
+        }
+        SolidBrush hintBrush(hintCol);
+        StringFormat sfL;
+        sfL.SetTrimming(StringTrimmingEllipsisCharacter);
+        sfL.SetFormatFlags(StringFormatFlagsNoWrap);
+        g.DrawString(hint.c_str(), -1, hintFont,
+                     RectF(static_cast<REAL>(pad), DpiScaleF(35.0f, dpi_),
+                           static_cast<REAL>(w - pad * 2), DpiScaleF(18.0f, dpi_)),
+                     &sfL, &hintBrush);
 
-        // Shift key shows subtle diagnostics
-        if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) {
-            std::wstring diag = L"e" + std::to_wstring(lastStep_.diagExt) +
-                                L" r" + std::to_wstring(lastStep_.diagRun) +
-                                L" d" + std::to_wstring(lastStep_.diagD) +
-                                L" p" + std::to_wstring(lastStep_.diagPath) +
-                                (lastStep_.appended ? L" +" : L" -");
-            g.DrawString(diag.c_str(), -1, hintFont,
-                         RectF(static_cast<REAL>(w) - DpiScaleF(155.0f, dpi_), DpiScaleF(33.0f, dpi_),
-                               DpiScaleF(143.0f, dpi_), DpiScaleF(20.0f, dpi_)),
-                         &sfR, &hintBrush);
+        // Subtle height capacity bar along header bottom
+        if (stitcher_.MaxAllowedHeight() > 0) {
+            float ratio = std::min(1.0f, static_cast<float>(stitcher_.TotalHeight()) /
+                                         static_cast<float>(stitcher_.MaxAllowedHeight()));
+            SolidBrush progBg(Color(255, 38, 40, 48));
+            g.FillRectangle(&progBg, 1.0f, static_cast<REAL>(DpiScale(57, dpi_)), static_cast<REAL>(w - 2), 2.0f);
+            Color barCol = (ratio > 0.85f) ? Color(255, 245, 166, 35) : Color(255, 0, 174, 255);
+            SolidBrush progFg(barCol);
+            g.FillRectangle(&progFg, 1.0f, static_cast<REAL>(DpiScale(57, dpi_)),
+                            std::max(4.0f, static_cast<REAL>(w - 2) * ratio), 2.0f);
         }
 
         // Preview well background
-        SolidBrush pvBg(Color(255, 14, 14, 17));
+        SolidBrush pvBg(Color(255, 13, 14, 18));
         FillRoundedRectangle(g, &pvBg, static_cast<REAL>(pv.left), static_cast<REAL>(pv.top),
                              static_cast<REAL>(pvW), static_cast<REAL>(pvH), DpiScaleF(6.0f, dpi_));
 
-        // Done / Cancel buttons with hover state
-        RECT rDone = DoneButtonRect();
-        RECT rCancel = CancelButtonRect();
-        SolidBrush doneBrush(hoveredBtn_ == 1 ? Color(255, 58, 218, 126) : Color(255, 42, 192, 106));
-        FillRoundedRectangle(g, &doneBrush, static_cast<REAL>(rDone.left), static_cast<REAL>(rDone.top),
-                             static_cast<REAL>(rDone.right - rDone.left), static_cast<REAL>(rDone.bottom - rDone.top),
-                             DpiScaleF(6.0f, dpi_));
+        // Row 1 buttons: AutoScroll, Pause/Resume, Restart
+        Font* smBtnFont = FontCache::Instance().Get(L"Microsoft YaHei", DpiScaleF(12.0f, dpi_), FontStyleRegular, UnitPixel);
+        Font* lgBtnFont = FontCache::Instance().Get(L"Microsoft YaHei", DpiScaleF(13.0f, dpi_), FontStyleBold, UnitPixel);
 
-        SolidBrush cancelBrush(hoveredBtn_ == 2 ? Color(255, 78, 78, 86) : Color(255, 56, 56, 63));
-        FillRoundedRectangle(g, &cancelBrush, static_cast<REAL>(rCancel.left), static_cast<REAL>(rCancel.top),
-                             static_cast<REAL>(rCancel.right - rCancel.left), static_cast<REAL>(rCancel.bottom - rCancel.top),
-                             DpiScaleF(6.0f, dpi_));
+        Color autoFill = autoScrolling_
+            ? (hoveredBtn_ == BtnId::AutoScroll ? Color(255, 0, 194, 245) : Color(255, 0, 162, 224))
+            : (hoveredBtn_ == BtnId::AutoScroll ? Color(255, 58, 62, 74) : Color(255, 44, 46, 56));
+        DrawButtonBox(g, AutoScrollButtonRect(), autoFill,
+                      autoScrolling_ ? Color(255, 110, 226, 255) : Color(255, 68, 70, 82),
+                      autoScrolling_ ? L"停止滚动" : L"自动滚动",
+                      smBtnFont, Color(255, 255, 255, 255), dpi_);
 
-        Font* btnFont = FontCache::Instance().Get(L"Microsoft YaHei", DpiScaleF(13.0f, dpi_), FontStyleBold, UnitPixel);
-        StringFormat sfC;
-        sfC.SetAlignment(StringAlignmentCenter);
-        sfC.SetLineAlignment(StringAlignmentCenter);
-        SolidBrush btnText(Color(255, 255, 255, 255));
-        g.DrawString(L"完成", -1, btnFont,
-                     RectF(static_cast<REAL>(rDone.left), static_cast<REAL>(rDone.top),
-                           static_cast<REAL>(rDone.right - rDone.left), static_cast<REAL>(rDone.bottom - rDone.top)),
-                     &sfC, &btnText);
-        g.DrawString(L"取消", -1, btnFont,
-                     RectF(static_cast<REAL>(rCancel.left), static_cast<REAL>(rCancel.top),
-                           static_cast<REAL>(rCancel.right - rCancel.left), static_cast<REAL>(rCancel.bottom - rCancel.top)),
-                     &sfC, &btnText);
+        Color pauseFill = paused_
+            ? (hoveredBtn_ == BtnId::Pause ? Color(255, 232, 164, 42) : Color(255, 208, 142, 30))
+            : (hoveredBtn_ == BtnId::Pause ? Color(255, 58, 62, 74) : Color(255, 44, 46, 56));
+        DrawButtonBox(g, PauseButtonRect(), pauseFill,
+                      paused_ ? Color(255, 255, 205, 100) : Color(255, 68, 70, 82),
+                      paused_ ? L"继续" : L"暂停",
+                      smBtnFont, Color(255, 255, 255, 255), dpi_);
+
+        Color restartFill = (hoveredBtn_ == BtnId::Restart) ? Color(255, 58, 62, 74) : Color(255, 44, 46, 56);
+        DrawButtonBox(g, RestartButtonRect(), restartFill, Color(255, 68, 70, 82),
+                      L"重录", smBtnFont, Color(255, 235, 238, 246), dpi_);
+
+        // Row 2 buttons: Cancel, Done
+        Color cancelFill = (hoveredBtn_ == BtnId::Cancel) ? Color(255, 80, 62, 68) : Color(255, 56, 56, 65);
+        DrawButtonBox(g, CancelButtonRect(), cancelFill, Color(255, 78, 78, 88),
+                      L"取消 (Esc)", lgBtnFont, Color(255, 240, 240, 245), dpi_);
+
+        Color doneFill = (hoveredBtn_ == BtnId::Done) ? Color(255, 54, 214, 122) : Color(255, 38, 186, 102);
+        DrawButtonBox(g, DoneButtonRect(), doneFill, Color(255, 72, 230, 140),
+                      L"完成长截屏", lgBtnFont, Color(255, 255, 255, 255), dpi_);
     }
 
-    // Fast GDI StretchDIBits for live strip preview (far faster than creating GDI+ bitmaps)
-    if (stitcher_.TotalHeight() > 0 && stitcher_.StripCount() > 0 && panelScale_ > 0.0f) {
-        int dispW = std::max(1, static_cast<int>(std::lround(stitcher_.Width() * panelScale_)));
-        int dispX = pv.left + (pvW - dispW) / 2;
+    // 2. Fast GDI StretchDIBits ONLY for visible strips intersecting preview well!
+    if (stitcher_.TotalHeight() > 0 && stitcher_.StripCount() > 0 && scale > 0.0f && pvW > 4 && pvH > 4) {
+        int dispW = std::max(1, static_cast<int>(std::lround(stitcher_.Width() * scale)));
+        int totalDispH = std::max(1, static_cast<int>(std::lround(stitcher_.TotalHeight() * scale)));
+        int maxScroll = MaxPreviewScrollY(pvW, pvH, scale);
+        int scrollBarReserve = (maxScroll > 0) ? DpiScale(8, dpi_) : 0;
+        int dispX = pv.left + (pvW - scrollBarReserve - dispW) / 2;
 
         int savedDC = SaveDC(memDC_);
-        IntersectClipRect(memDC_, pv.left, pv.top, pv.right, pv.bottom);
+        IntersectClipRect(memDC_, pv.left + 1, pv.top + 1, pv.right - 1, pv.bottom - 1);
         SetStretchBltMode(memDC_, HALFTONE);
         SetBrushOrgEx(memDC_, 0, 0, nullptr);
 
-        float yCursor = static_cast<float>(pv.top);
+        float yCursor = static_cast<float>(pv.top - previewScrollY_);
         for (size_t i = 0; i < stitcher_.StripCount(); ++i) {
             int rows = stitcher_.StripFilledRows(i);
             if (rows <= 0) continue;
-            float nextY = yCursor + static_cast<float>(rows) * panelScale_;
+            float nextY = yCursor + static_cast<float>(rows) * scale;
             int dstY = static_cast<int>(std::lround(yCursor));
-            int dstH = std::max(1, static_cast<int>(std::lround(nextY)) - dstY);
+            int dstEnd = static_cast<int>(std::lround(nextY));
+            int dstH = std::max(1, dstEnd - dstY);
 
-            BITMAPINFO bmi{};
-            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            bmi.bmiHeader.biWidth = stitcher_.Width();
-            bmi.bmiHeader.biHeight = -rows; // top-down
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
+            // Cull strips completely outside the visible preview well!
+            if (dstY + dstH >= pv.top && dstY <= pv.bottom) {
+                const uint8_t* pixels = stitcher_.StripPixels(i);
+                if (pixels) {
+                    BITMAPINFO bmi{};
+                    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                    bmi.bmiHeader.biWidth = stitcher_.Width();
+                    bmi.bmiHeader.biHeight = -rows;
+                    bmi.bmiHeader.biPlanes = 1;
+                    bmi.bmiHeader.biBitCount = 32;
+                    bmi.bmiHeader.biCompression = BI_RGB;
 
-            StretchDIBits(memDC_, dispX, dstY, dispW, dstH,
-                          0, 0, stitcher_.Width(), rows,
-                          stitcher_.StripPixels(i), &bmi, DIB_RGB_COLORS, SRCCOPY);
+                    StretchDIBits(memDC_, dispX, dstY, dispW, dstH,
+                                  0, 0, stitcher_.Width(), rows,
+                                  pixels, &bmi, DIB_RGB_COLORS, SRCCOPY);
+                }
+            }
             yCursor = nextY;
+            if (dstY > pv.bottom) break;
         }
         RestoreDC(memDC_, savedDC);
 
-        Gdiplus::Graphics g(memDC_);
-        Gdiplus::Pen framePen(Gdiplus::Color(255, 72, 72, 80), 1.0f);
-        int dispTotalH = std::min(pvH, static_cast<int>(std::lround(stitcher_.TotalHeight() * panelScale_)));
-        g.DrawRectangle(&framePen, dispX, pv.top, dispW, dispTotalH);
+        // 3. Preview overlay chrome: slim scrollbar thumb + Fit/Follow toggle pill
+        using namespace Gdiplus;
+        Graphics g(memDC_);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+
+        Pen wellRim(Color(255, 58, 60, 70), 1.0f);
+        DrawRoundedRectangle(g, &wellRim, static_cast<REAL>(pv.left), static_cast<REAL>(pv.top),
+                             static_cast<REAL>(pvW - 1), static_cast<REAL>(pvH - 1), DpiScaleF(6.0f, dpi_));
+
+        if (maxScroll > 0) {
+            REAL trackX = static_cast<REAL>(pv.right - DpiScale(6, dpi_));
+            REAL trackY = static_cast<REAL>(pv.top + DpiScale(6, dpi_));
+            REAL trackH = static_cast<REAL>(std::max(10, pvH - DpiScale(12, dpi_)));
+            REAL thumbW = DpiScaleF(4.0f, dpi_);
+            REAL thumbH = std::max(DpiScaleF(20.0f, dpi_), trackH * (static_cast<REAL>(pvH) / static_cast<REAL>(totalDispH)));
+            REAL t = static_cast<REAL>(previewScrollY_) / static_cast<REAL>(maxScroll);
+            REAL thumbY = trackY + (trackH - thumbH) * t;
+            SolidBrush thumbBrush(Color(180, 140, 150, 168));
+            FillRoundedRectangle(g, &thumbBrush, trackX, thumbY, thumbW, thumbH, thumbW * 0.5f);
+        }
+
+        // Toggle pill (top-right of preview well)
+        RECT pill = ViewModePillRect();
+        Font* pillFont = FontCache::Instance().Get(L"Microsoft YaHei", DpiScaleF(10.5f, dpi_), FontStyleRegular, UnitPixel);
+        Color pillFill = (hoveredBtn_ == BtnId::ViewMode) ? Color(235, 42, 46, 58) : Color(195, 20, 22, 28);
+        DrawButtonBox(g, pill, pillFill, Color(190, 90, 96, 112),
+                      previewFitAll_ ? L"全览模式" : L"跟随底部",
+                      pillFont, Color(240, 235, 240, 250), dpi_);
     }
 
     BitBlt(hdc, 0, 0, w, h, memDC_, 0, 0, SRCCOPY);
 }
+
+// ---------- Panel Message Loop ----------
 
 LRESULT CALLBACK ScrollCaptureSession::PanelWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     ScrollCaptureSession* self = nullptr;
@@ -462,11 +1095,11 @@ LRESULT CALLBACK ScrollCaptureSession::PanelWndProc(HWND hWnd, UINT msg, WPARAM 
     } else {
         self = reinterpret_cast<ScrollCaptureSession*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
     }
-    if (self) return self->HandleMessage(hWnd, msg, wParam, lParam);
+    if (self) return self->HandlePanelMessage(hWnd, msg, wParam, lParam);
     return DefWindowProcW(hWnd, msg, wParam, lParam);
 }
 
-LRESULT ScrollCaptureSession::HandleMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+LRESULT ScrollCaptureSession::HandlePanelMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_PAINT: {
             PAINTSTRUCT ps{};
@@ -482,32 +1115,54 @@ LRESULT ScrollCaptureSession::HandleMessage(HWND hWnd, UINT msg, WPARAM wParam, 
                 POINT scr{};
                 GetCursorPos(&scr);
                 ScreenToClient(hWnd, &scr);
-                RECT rDone = DoneButtonRect();
-                RECT rCancel = CancelButtonRect();
-                if (PtInRect(&rDone, scr) || PtInRect(&rCancel, scr)) {
+                if (HitTestButton(scr) != BtnId::None) {
                     SetCursor(LoadCursorW(nullptr, IDC_HAND));
-                } else if (scr.y < DpiScale(52, dpi_)) {
-                    SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
                 } else {
-                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                    RECT hdr = HeaderRect();
+                    if (PtInRect(&hdr, scr)) {
+                        SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                    } else {
+                        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                    }
                 }
                 return TRUE;
             }
             return DefWindowProcW(hWnd, msg, wParam, lParam);
+        case WM_ENTERSIZEMOVE:
+            inModalMove_ = true;
+            return 0;
+        case WM_EXITSIZEMOVE:
+            inModalMove_ = false;
+            return 0;
         case WM_TIMER:
-            if (wParam == kTimerPoll && active_) {
-                PollStep();
-            } else if (wParam == kTimerAnim && active_) {
-                InvalidateRect(hWnd, nullptr, FALSE);
+            if (!active_ || closing_) return 0;
+            if (wParam == kTimerPoll) {
+                if (!inModalMove_) PollStep();
+            } else if (wParam == kTimerAutoScroll) {
+                if (!inModalMove_) AutoScrollTick();
+            } else if (wParam == kTimerFlash) {
+                KillTimer(hWnd, kTimerFlash);
+                if (borderFlashActive_ && (GetTickCount() - lastStitchTick_ >= 380)) {
+                    borderFlashActive_ = false;
+                    UpdateFrameOverlayVisual();
+                    InvalidateRect(hWnd, nullptr, FALSE);
+                } else if (borderFlashActive_) {
+                    SetTimer(hWnd, kTimerFlash, 220, nullptr);
+                }
             }
+            return 0;
+        case WM_APP_FINISH:
+            Finish();
+            return 0;
+        case WM_APP_CANCEL:
+            Cancel();
+            return 0;
+        case WM_APP_RESTART:
+            RestartCapture();
             return 0;
         case WM_MOUSEMOVE: {
             POINT pt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
-            RECT rDone = DoneButtonRect();
-            RECT rCancel = CancelButtonRect();
-            int nextHover = 0;
-            if (PtInRect(&rDone, pt)) nextHover = 1;
-            else if (PtInRect(&rCancel, pt)) nextHover = 2;
+            BtnId nextHover = HitTestButton(pt);
             if (nextHover != hoveredBtn_) {
                 hoveredBtn_ = nextHover;
                 InvalidateRect(hWnd, nullptr, FALSE);
@@ -517,34 +1172,82 @@ LRESULT ScrollCaptureSession::HandleMessage(HWND hWnd, UINT msg, WPARAM wParam, 
             return 0;
         }
         case WM_MOUSELEAVE:
-            if (hoveredBtn_ != 0) {
-                hoveredBtn_ = 0;
+            if (hoveredBtn_ != BtnId::None) {
+                hoveredBtn_ = BtnId::None;
                 InvalidateRect(hWnd, nullptr, FALSE);
             }
             return 0;
+        case WM_MOUSEWHEEL: {
+            // Allow scrolling through the live stitched preview well smoothly
+            RECT pv = PreviewAreaRect();
+            int pvW = pv.right - pv.left;
+            int pvH = pv.bottom - pv.top;
+            float sc = ComputePreviewScale(pvW, pvH);
+            int maxScroll = MaxPreviewScrollY(pvW, pvH, sc);
+            if (!previewFitAll_ && maxScroll > 0) {
+                int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                int step = DpiScale(64, dpi_);
+                previewScrollY_ -= (delta > 0 ? step : -step);
+                if (previewScrollY_ >= maxScroll) {
+                    previewScrollY_ = maxScroll;
+                    previewFollowTail_ = true;
+                } else {
+                    previewScrollY_ = std::max(0, previewScrollY_);
+                    previewFollowTail_ = false;
+                }
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+            return 0;
+        }
         case WM_LBUTTONDOWN: {
             POINT pt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
-            RECT rDone = DoneButtonRect();
-            RECT rCancel = CancelButtonRect();
-            if (PtInRect(&rDone, pt)) {
-                Finish();
-            } else if (PtInRect(&rCancel, pt)) {
-                Cancel();
-            } else if (pt.y < DpiScale(52, dpi_)) {
-                // Allow dragging the floating panel by its header bar
-                ReleaseCapture();
-                SendMessageW(hWnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+            BtnId hit = HitTestButton(pt);
+            switch (hit) {
+                case BtnId::Done:
+                    RequestFinish();
+                    return 0;
+                case BtnId::Cancel:
+                    RequestCancel();
+                    return 0;
+                case BtnId::AutoScroll:
+                    ToggleAutoScroll();
+                    return 0;
+                case BtnId::Pause:
+                    TogglePause();
+                    return 0;
+                case BtnId::Restart:
+                    PostMessageW(hWnd, WM_APP_RESTART, 0, 0);
+                    return 0;
+                case BtnId::ViewMode: {
+                    previewFitAll_ = !previewFitAll_;
+                    previewFollowTail_ = true;
+                    RECT pv = PreviewAreaRect();
+                    ClampPreviewScroll(pv.right - pv.left, pv.bottom - pv.top);
+                    InvalidateRect(hWnd, nullptr, FALSE);
+                    return 0;
+                }
+                case BtnId::None: {
+                    RECT hdr = HeaderRect();
+                    if (PtInRect(&hdr, pt)) {
+                        ReleaseCapture();
+                        SendMessageW(hWnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+                    }
+                    return 0;
+                }
             }
             return 0;
         }
         case WM_KEYDOWN:
-            if (wParam == VK_ESCAPE) Cancel();
-            else if (wParam == VK_RETURN) Finish();
+            if (wParam == VK_ESCAPE) RequestCancel();
+            else if (wParam == VK_RETURN) RequestFinish();
+            else if (wParam == VK_SPACE) TogglePause();
+            else if (wParam == 'A') ToggleAutoScroll();
+            else if (wParam == 'R') PostMessageW(hWnd, WM_APP_RESTART, 0, 0);
             return 0;
         case WM_DESTROY:
             KillTimer(hWnd, kTimerPoll);
-            KillTimer(hWnd, kTimerAnim);
-            animTimerActive_ = false;
+            KillTimer(hWnd, kTimerAutoScroll);
+            KillTimer(hWnd, kTimerFlash);
             ReleasePanelBuffer();
             if (hPanel_ == hWnd) hPanel_ = nullptr;
             return 0;

@@ -273,12 +273,20 @@ public:
     bool hasHoveredSubControl = false;
     DWORD toolbarAnimStart = 0;
 
-    // Long capture preview state
+    // Long capture preview state (zero-copy direct DIBSection rendering + scroll/zoom inspection)
+    bool pendingLongCapture = false;
     bool longPreviewActive = false;
     HBITMAP longFinalHbmp = nullptr;
-    std::unique_ptr<Gdiplus::Bitmap> longViewBmp;
+    HDC longFinalDC = nullptr;
     int longFinalW = 0;
     int longFinalH = 0;
+    double longPreviewScale = 1.0;
+    double longFitScale = 1.0;
+    double longReadScale = 1.0;
+    double longScrollX = 0.0;
+    double longScrollY = 0.0;
+    bool isPanningLongPreview = false;
+    POINT longPanLastPt{ 0, 0 };
 
     // Frame paint clip
     RECT paintRect{ 0, 0, 0, 0 };
@@ -695,6 +703,8 @@ public:
     }
 
     void CancelActiveDrags() {
+        pendingLongCapture = false;
+        isPanningLongPreview = false;
         mosaicSliderDrag = 0;
         isRotatingText = false;
         isResizingText = false;
@@ -737,14 +747,71 @@ public:
         StopToolbarSlideIn();
         scrollSession.CancelSilent();
         longPreviewActive = false;
-        longViewBmp.reset();
+        pendingLongCapture = false;
+        isPanningLongPreview = false;
+        if (longFinalDC) {
+            DeleteDC(longFinalDC);
+            longFinalDC = nullptr;
+        }
         if (longFinalHbmp) {
             DeleteObject(longFinalHbmp);
             longFinalHbmp = nullptr;
         }
         longFinalW = longFinalH = 0;
+        longPreviewScale = longFitScale = longReadScale = 1.0;
+        longScrollX = longScrollY = 0.0;
         copiedHexFeedback.clear();
         copiedHexExpireTick = 0;
+    }
+
+    double LongPreviewMaxScrollX() const {
+        if (!longPreviewActive || longFinalW <= 0) return 0.0;
+        int vw = std::max(1, static_cast<int>(selection.right - selection.left));
+        return std::max(0.0, longFinalW * longPreviewScale - static_cast<double>(vw));
+    }
+
+    double LongPreviewMaxScrollY() const {
+        if (!longPreviewActive || longFinalH <= 0) return 0.0;
+        int vh = std::max(1, static_cast<int>(selection.bottom - selection.top));
+        return std::max(0.0, longFinalH * longPreviewScale - static_cast<double>(vh));
+    }
+
+    void ClampLongPreviewScroll() {
+        longScrollX = std::max(0.0, std::min(LongPreviewMaxScrollX(), longScrollX));
+        longScrollY = std::max(0.0, std::min(LongPreviewMaxScrollY(), longScrollY));
+    }
+
+    void UpdateLongPreviewViewportForScale(double newScale, bool keepCenter) {
+        if (!longPreviewActive || longFinalW <= 0 || longFinalH <= 0) return;
+        RECT mon = ActiveMonitorBoundsOverlay();
+        UINT dpi = ActiveUiDpi();
+        int maxW = std::max(160, static_cast<int>(mon.right - mon.left) - DpiScale(140, dpi));
+        int maxH = std::max(160, static_cast<int>(mon.bottom - mon.top) - DpiScale(180, dpi));
+
+        double oldScale = std::max(0.01, longPreviewScale);
+        int oldVw = std::max(1, static_cast<int>(selection.right - selection.left));
+        int oldVh = std::max(1, static_cast<int>(selection.bottom - selection.top));
+        double centerImgX = (longScrollX + oldVw * 0.5) / oldScale;
+        double centerImgY = (longScrollY + oldVh * 0.5) / oldScale;
+
+        double minScale = std::max(0.02, std::min(longFitScale, 0.25));
+        longPreviewScale = std::max(minScale, std::min(2.0, newScale));
+
+        int vw = std::max(DpiScale(120, dpi), std::min(maxW, static_cast<int>(std::lround(longFinalW * longPreviewScale))));
+        int vh = std::max(DpiScale(120, dpi), std::min(maxH, static_cast<int>(std::lround(longFinalH * longPreviewScale))));
+        int vx = static_cast<int>(mon.left) + (static_cast<int>(mon.right - mon.left) - vw) / 2;
+        int vy = static_cast<int>(mon.top) +
+                 std::max(DpiScale(42, dpi), static_cast<int>((mon.bottom - mon.top) - vh - DpiScale(64, dpi)) / 2);
+        selection = RECT{ vx, vy, vx + vw, vy + vh };
+
+        if (keepCenter) {
+            longScrollX = centerImgX * longPreviewScale - vw * 0.5;
+            longScrollY = centerImgY * longPreviewScale - vh * 0.5;
+        } else {
+            longScrollX = 0.0;
+            longScrollY = 0.0;
+        }
+        ClampLongPreviewScroll();
     }
 
     ResizeHandle HitTestSelectionHandle(POINT pt) const {
@@ -866,6 +933,20 @@ public:
 
     void ApplyCursorForPoint(POINT pt) {
         // 1. Active drag states lock their exact semantic cursor
+        if (isPanningLongPreview && longPreviewActive) {
+            int dx = pt.x - longPanLastPt.x;
+            int dy = pt.y - longPanLastPt.y;
+            if (dx != 0 || dy != 0) {
+                longScrollX -= static_cast<double>(dx);
+                longScrollY -= static_cast<double>(dy);
+                ClampLongPreviewScroll();
+                longPanLastPt = pt;
+                InvalidateRect(hWnd, &selection, FALSE);
+            }
+            ApplyCursorForPoint(pt);
+            return;
+        }
+
         if (mosaicSliderDrag == 1) { SetCursor(nullptr); return; }
         if (mosaicSliderDrag == 2) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return; }
         if (isRotatingText)        { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return; }
@@ -930,7 +1011,13 @@ public:
         }
 
         if (longPreviewActive) {
-            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            if (isPanningLongPreview) {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+            } else if (PtInRect(&selection, pt) && (LongPreviewMaxScrollY() > 0.5 || LongPreviewMaxScrollX() > 0.5)) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            } else {
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            }
             return;
         }
 
@@ -1074,16 +1161,22 @@ public:
 
     void EnterScrollCapture() {
         if (!selectionDone || scrollSession.IsActive() || longPreviewActive) return;
+        if (!screen.IsValid() || !screen.SourceBgra()) return;
         int x1 = std::max(0L, std::min(selection.left, selection.right));
         int y1 = std::max(0L, std::min(selection.top, selection.bottom));
         int x2 = std::min(static_cast<LONG>(screen.Width()), std::max(selection.left, selection.right));
         int y2 = std::min(static_cast<LONG>(screen.Height()), std::max(selection.top, selection.bottom));
         int rw = x2 - x1;
         int rh = y2 - y1;
-        if (rw < 60 || rh < 60) return;
+        if (rw < 40 || rh < 40) {
+            ShowTrayNotification(L"SnapCapture", L"选区过小（需至少 40×40 像素），无法开启滚动长截屏。", NIIF_INFO);
+            return;
+        }
 
         CommitEditingText();
         selectedIndex = -1;
+        StopToolbarSlideIn();
+        if (hWnd) KillTimer(hWnd, kTimerCaret);
 
         RECT regionScreen{
             x1 + screen.ScreenX(),
@@ -1107,6 +1200,7 @@ public:
             ShowWindow(hWnd, SW_SHOW);
             SetForegroundWindow(hWnd);
             InvalidateRect(hWnd, nullptr, FALSE);
+            ShowTrayNotification(L"SnapCapture", L"滚动长截屏启动失败，请重试或缩小选区。", NIIF_WARNING);
         }
     }
 
@@ -1117,35 +1211,38 @@ public:
             return;
         }
 
-        if (longFinalHbmp) DeleteObject(longFinalHbmp);
+        if (longFinalDC) {
+            DeleteDC(longFinalDC);
+            longFinalDC = nullptr;
+        }
+        if (longFinalHbmp) {
+            DeleteObject(longFinalHbmp);
+            longFinalHbmp = nullptr;
+        }
         longFinalHbmp = finalBmp;
         longFinalW = finalW;
         longFinalH = finalH;
 
-        RECT mon = ActiveMonitorBoundsOverlay();
-        UINT dpi = ActiveUiDpi();
-        int maxW = std::max(120, static_cast<int>(mon.right - mon.left) - DpiScale(160, dpi));
-        int maxH = std::max(120, static_cast<int>(mon.bottom - mon.top) - DpiScale(180, dpi));
-        double scale = std::min(1.0, std::min(static_cast<double>(maxW) / finalW,
-                                              static_cast<double>(maxH) / finalH));
-        scale = std::max(0.02, scale);
-        int vw = std::max(1, static_cast<int>(std::lround(finalW * scale)));
-        int vh = std::max(1, static_cast<int>(std::lround(finalH * scale)));
-
-        std::unique_ptr<Gdiplus::Bitmap> srcGdi(Gdiplus::Bitmap::FromHBITMAP(finalBmp, nullptr));
-        std::unique_ptr<Gdiplus::Bitmap> view(new Gdiplus::Bitmap(vw, vh, PixelFormat32bppARGB));
-        if (srcGdi && view && srcGdi->GetLastStatus() == Gdiplus::Ok && view->GetLastStatus() == Gdiplus::Ok) {
-            Gdiplus::Graphics gv(view.get());
-            gv.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-            gv.DrawImage(srcGdi.get(), Gdiplus::Rect(0, 0, vw, vh), 0, 0, finalW, finalH, Gdiplus::UnitPixel);
-            longViewBmp = std::move(view);
+        HDC hScr = GetDC(nullptr);
+        if (hScr) {
+            longFinalDC = CreateCompatibleDC(hScr);
+            ReleaseDC(nullptr, hScr);
         }
 
-        int vx = static_cast<int>(mon.left) + (static_cast<int>(mon.right - mon.left) - vw) / 2;
-        int vy = static_cast<int>(mon.top) +
-                 std::max(DpiScale(36, dpi), static_cast<int>((mon.bottom - mon.top) - vh - DpiScale(60, dpi)) / 2);
-        selection = RECT{ vx, vy, vx + vw, vy + vh };
+        RECT mon = ActiveMonitorBoundsOverlay();
+        UINT dpi = ActiveUiDpi();
+        int maxW = std::max(160, static_cast<int>(mon.right - mon.left) - DpiScale(140, dpi));
+        int maxH = std::max(160, static_cast<int>(mon.bottom - mon.top) - DpiScale(180, dpi));
+
+        longFitScale = std::max(0.02, std::min(1.0, std::min(static_cast<double>(maxW) / finalW,
+                                                             static_cast<double>(maxH) / finalH)));
+        longReadScale = std::max(longFitScale, std::min(1.0, static_cast<double>(maxW) / finalW));
+
         longPreviewActive = true;
+        // For tall long captures, open in readable full-width scrollable view instead of a squished sliver!
+        double initScale = (finalH > static_cast<int>(maxH * 1.35)) ? longReadScale : longFitScale;
+        UpdateLongPreviewViewportForScale(initScale, false);
+
         annotationMode = AnnotationMode::None;
         selectedIndex = -1;
         shapes.clear();
@@ -1154,6 +1251,7 @@ public:
         if (hWnd) {
             ShowWindow(hWnd, SW_SHOW);
             SetForegroundWindow(hWnd);
+            SetFocus(hWnd);
             StartToolbarSlideIn();
             InvalidateRect(hWnd, nullptr, FALSE);
             SyncCursorNow();
@@ -1687,16 +1785,47 @@ public:
         UINT dpi = ActiveUiDpi();
 
         if (hasSelection) {
-            // 2. Restore clear screen content (or fitted long preview) inside selection
+            // 2. Restore clear screen content (or zero-copy scrollable/zoomable long preview) inside selection
             RECT rcClr{};
             if (IntersectRect(&rcClr, &normSel, &pr)) {
-                if (longPreviewActive && longViewBmp) {
-                    g.DrawImage(longViewBmp.get(),
-                                RectF(static_cast<REAL>(rcClr.left), static_cast<REAL>(rcClr.top),
-                                      static_cast<REAL>(rcClr.right - rcClr.left), static_cast<REAL>(rcClr.bottom - rcClr.top)),
-                                static_cast<REAL>(rcClr.left - normSel.left), static_cast<REAL>(rcClr.top - normSel.top),
-                                static_cast<REAL>(rcClr.right - rcClr.left), static_cast<REAL>(rcClr.bottom - rcClr.top),
-                                UnitPixel);
+                if (longPreviewActive && longFinalHbmp && longFinalDC && longFinalW > 0 && longFinalH > 0) {
+                    int vw = std::max(1, static_cast<int>(normSel.right - normSel.left));
+                    int vh = std::max(1, static_cast<int>(normSel.bottom - normSel.top));
+                    int srcX = std::max(0, std::min(longFinalW - 1, static_cast<int>(std::floor(longScrollX / longPreviewScale))));
+                    int srcY = std::max(0, std::min(longFinalH - 1, static_cast<int>(std::floor(longScrollY / longPreviewScale))));
+                    int srcW = std::max(1, std::min(longFinalW - srcX, static_cast<int>(std::ceil(vw / longPreviewScale))));
+                    int srcH = std::max(1, std::min(longFinalH - srcY, static_cast<int>(std::ceil(vh / longPreviewScale))));
+
+                    g.Flush(FlushIntentionSync);
+                    int savedDC = SaveDC(hMemDC);
+                    IntersectClipRect(hMemDC, rcClr.left, rcClr.top, rcClr.right, rcClr.bottom);
+                    SetStretchBltMode(hMemDC, HALFTONE);
+                    SetBrushOrgEx(hMemDC, 0, 0, nullptr);
+                    // Select transiently so longFinalHbmp is never locked in a DC when GetDIBits/DeleteObject runs!
+                    HGDIOBJ oldLong = SelectObject(longFinalDC, longFinalHbmp);
+                    StretchBlt(hMemDC, normSel.left, normSel.top, vw, vh,
+                               longFinalDC, srcX, srcY, srcW, srcH, SRCCOPY);
+                    SelectObject(longFinalDC, oldLong);
+                    RestoreDC(hMemDC, savedDC);
+
+                    // Subtle scrollbar thumb on right edge when tall preview is scrollable
+                    double maxSY = LongPreviewMaxScrollY();
+                    if (maxSY > 1.0) {
+                        REAL trackW = DpiScaleF(6.0f, dpi);
+                        REAL pad = DpiScaleF(6.0f, dpi);
+                        REAL trackX = static_cast<REAL>(normSel.right) - trackW - pad;
+                        REAL trackY = static_cast<REAL>(normSel.top) + pad;
+                        REAL trackH = std::max(16.0f, static_cast<REAL>(vh) - pad * 2.0f);
+                        double totalDispH = longFinalH * longPreviewScale;
+                        REAL thumbH = std::max(DpiScaleF(26.0f, dpi),
+                                               static_cast<REAL>(trackH * (static_cast<double>(vh) / std::max(1.0, totalDispH))));
+                        REAL t = static_cast<REAL>(longScrollY / maxSY);
+                        REAL thumbY = trackY + (trackH - thumbH) * t;
+                        SolidBrush trackBg(Color(90, 0, 0, 0));
+                        FillRoundedRectangle(g, &trackBg, trackX, trackY, trackW, trackH, trackW * 0.5f);
+                        SolidBrush thumbFg(Color(200, 0, 174, 255));
+                        FillRoundedRectangle(g, &thumbFg, trackX, thumbY, trackW, thumbH, trackW * 0.5f);
+                    }
                 } else {
                     BitBlt(hMemDC, rcClr.left, rcClr.top, rcClr.right - rcClr.left, rcClr.bottom - rcClr.top,
                            screen.SourceDC(), rcClr.left, rcClr.top, SRCCOPY);
@@ -1756,9 +1885,14 @@ public:
             }
 
             // 7. Dimension pill badge
-            std::wstring dimText = longPreviewActive
-                ? (L"长截屏 " + std::to_wstring(longFinalW) + L" × " + std::to_wstring(longFinalH))
-                : (std::to_wstring(normSel.right - normSel.left) + L" × " + std::to_wstring(normSel.bottom - normSel.top));
+            std::wstring dimText;
+            if (longPreviewActive) {
+                int pct = static_cast<int>(std::lround(longPreviewScale * 100.0));
+                dimText = L"长截屏 " + std::to_wstring(longFinalW) + L" × " + std::to_wstring(longFinalH) +
+                          L"  (" + std::to_wstring(pct) + L"%)  |  滚轮浏览  Ctrl+滚轮缩放  0键切换全览";
+            } else {
+                dimText = std::to_wstring(normSel.right - normSel.left) + L" × " + std::to_wstring(normSel.bottom - normSel.top);
+            }
             Font* dimFont = FontCache::Instance().Get(L"Microsoft YaHei", DpiScaleF(12.0f, dpi), FontStyleBold, UnitPixel);
             StringFormat sfC;
             sfC.SetAlignment(StringAlignmentCenter);
@@ -2302,6 +2436,20 @@ public:
         lastMousePt = pt;
         hasMousePos = true;
         showMosaicCursor = false;
+
+        if (isPanningLongPreview && longPreviewActive) {
+            int dx = pt.x - longPanLastPt.x;
+            int dy = pt.y - longPanLastPt.y;
+            if (dx != 0 || dy != 0) {
+                longScrollX -= static_cast<double>(dx);
+                longScrollY -= static_cast<double>(dy);
+                ClampLongPreviewScroll();
+                longPanLastPt = pt;
+                InvalidateRect(hWnd, &selection, FALSE);
+            }
+            ApplyCursorForPoint(pt);
+            return;
+        }
 
         if (mosaicSliderDrag == 1) {
             int nextVal = SliderValueFromX(pt.x, draggingSliderTrack, kMosaicBrushMin, kMosaicBrushMax);
@@ -2856,13 +3004,27 @@ public:
             if (PtInRect(&mainLayout.buttons[i].rect, pt)) {
                 if (mainLayout.buttons[i].enabled) {
                     hoveredButtonIndex = static_cast<int>(i);
+                    if (mainLayout.buttons[i].action == ToolAction::LongCapture) {
+                        // Defer hiding overlay until button-up so WM_LBUTTONUP never leaks into underlying app!
+                        pendingLongCapture = true;
+                        SetCapture(hWnd);
+                        return;
+                    }
                     HandleToolbarAction(mainLayout.buttons[i].action);
                 }
                 return;
             }
         }
         if (PtInRect(&mainLayout.barBox, pt)) return;
-        if (longPreviewActive) return;
+        if (longPreviewActive) {
+            if (PtInRect(&selection, pt) && (LongPreviewMaxScrollY() > 0.5 || LongPreviewMaxScrollX() > 0.5)) {
+                isPanningLongPreview = true;
+                longPanLastPt = pt;
+                SetCapture(hWnd);
+                ApplyCursorForPoint(pt);
+            }
+            return;
+        }
 
         // 1. Active inline text editor: interior -> place caret / drag-select; border -> drag-move!
         if (isEditingText) {
@@ -3099,6 +3261,30 @@ public:
     }
 
     void OnLButtonUp(POINT pt) {
+        if (pendingLongCapture) {
+            pendingLongCapture = false;
+            if (GetCapture() == hWnd) ReleaseCapture();
+            ToolbarLayout mainLayout = BuildMainLayout();
+            bool stillOnLongBtn = false;
+            for (const auto& btn : mainLayout.buttons) {
+                if (btn.action == ToolAction::LongCapture && PtInRect(&btn.rect, pt)) {
+                    stillOnLongBtn = true;
+                    break;
+                }
+            }
+            if (stillOnLongBtn) {
+                EnterScrollCapture();
+            } else {
+                ApplyCursorForPoint(pt);
+            }
+            return;
+        }
+        if (isPanningLongPreview) {
+            isPanningLongPreview = false;
+            if (GetCapture() == hWnd) ReleaseCapture();
+            ApplyCursorForPoint(pt);
+            return;
+        }
         if (mosaicSliderDrag != 0) {
             bool wasQuality = (mosaicSliderDrag == 2);
             mosaicSliderDrag = 0;
@@ -3388,6 +3574,54 @@ public:
         if (ctrl && vk == 'C' && selectionDone) { DoConfirm(); return; }
         if (vk == VK_RETURN && selectionDone)   { DoConfirm(); return; }
         if (vk == 'T' && selectionDone)         { DoPin(); return; }
+        if (!ctrl && vk == 'L' && selectionDone && !longPreviewActive) { EnterScrollCapture(); return; }
+
+        // Long preview keyboard navigation (scroll + zoom + fit/read toggle)
+        if (longPreviewActive) {
+            int pageStep = std::max(80, static_cast<int>((selection.bottom - selection.top) * 0.8));
+            int lineStep = DpiScale(80, ActiveUiDpi());
+            if (vk == VK_DOWN) {
+                longScrollY += lineStep;
+                ClampLongPreviewScroll();
+                InvalidateRect(hWnd, &selection, FALSE);
+                return;
+            }
+            if (vk == VK_UP) {
+                longScrollY -= lineStep;
+                ClampLongPreviewScroll();
+                InvalidateRect(hWnd, &selection, FALSE);
+                return;
+            }
+            if (vk == VK_NEXT) {
+                longScrollY += pageStep;
+                ClampLongPreviewScroll();
+                InvalidateRect(hWnd, &selection, FALSE);
+                return;
+            }
+            if (vk == VK_PRIOR) {
+                longScrollY -= pageStep;
+                ClampLongPreviewScroll();
+                InvalidateRect(hWnd, &selection, FALSE);
+                return;
+            }
+            if (vk == VK_HOME) {
+                longScrollY = 0.0;
+                InvalidateRect(hWnd, &selection, FALSE);
+                return;
+            }
+            if (vk == VK_END) {
+                longScrollY = LongPreviewMaxScrollY();
+                InvalidateRect(hWnd, &selection, FALSE);
+                return;
+            }
+            if (vk == '0' || vk == VK_NUMPAD0) {
+                bool atFit = (std::fabs(longPreviewScale - longFitScale) < 0.015);
+                UpdateLongPreviewViewportForScale(atFit ? longReadScale : longFitScale, true);
+                InvalidateRect(hWnd, nullptr, FALSE);
+                SyncCursorNow();
+                return;
+            }
+        }
 
         if ((vk == VK_DELETE || vk == VK_BACK) && SelectedShape()) {
             history.RecordBeforeChange(shapes);
@@ -3471,6 +3705,22 @@ public:
     }
 
     void OnMouseWheel(int delta) {
+        if (longPreviewActive) {
+            bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (ctrl) {
+                double factor = (delta > 0) ? 1.15 : (1.0 / 1.15);
+                UpdateLongPreviewViewportForScale(longPreviewScale * factor, true);
+                InvalidateRect(hWnd, nullptr, FALSE);
+                SyncCursorNow();
+            } else {
+                double step = static_cast<double>(DpiScale(110, ActiveUiDpi()));
+                longScrollY -= (delta > 0 ? step : -step);
+                ClampLongPreviewScroll();
+                InvalidateRect(hWnd, &selection, FALSE);
+            }
+            return;
+        }
+
         if (isHoveringRoundRadius) {
             int next = std::max(kRoundRadiusMin, std::min(kRoundRadiusMax, g_config.round_radius + (delta > 0 ? 1 : -1)));
             g_config.round_radius = next;
@@ -3542,7 +3792,12 @@ void CloseOverlayIfActive() {
 }
 
 void StartOverlayCapture() {
-    if (IsOverlayActive()) return;
+    if (IsOverlayActive()) {
+        if (g_overlaySession && g_overlaySession->scrollSession.IsActive()) {
+            g_overlaySession->scrollSession.BringToFront();
+        }
+        return;
+    }
 
     HotkeyManager::Instance().StopHooks();
 

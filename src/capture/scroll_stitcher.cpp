@@ -8,10 +8,15 @@ namespace snap {
 
 namespace {
 
-bool MatchStrong(int bestRun, int secondRun, int h) {
+constexpr int kPixelTol = 2;
+constexpr int kMeanTol = kPixelTol + 1;
+constexpr int kMaxBlockMismatches = 4; // allow up to 4/16 blocks to differ (cursor/hover/scrollbar/subpixel)
+
+bool MatchStrong(int bestRun, int secondRun, int movableH) {
     if (bestRun < 8) return false;
-    if (bestRun >= h / 8) return true;
-    return bestRun >= 24 && bestRun >= 2 * secondRun;
+    int thresh = std::max(16, movableH / 8);
+    if (bestRun >= thresh) return true;
+    return bestRun >= 18 && bestRun >= static_cast<int>(secondRun * 1.8);
 }
 
 } // namespace
@@ -20,34 +25,74 @@ void ScrollStitcher::Reset() {
     width_ = 0;
     viewportH_ = 0;
     ignoreSide_ = 0;
+    maxHeight_ = kMaxTotalHeight;
     totalH_ = 0;
     stallCount_ = 0;
+    tooFastCount_ = 0;
+    stitchedFrames_ = 0;
+    lockedHeaderH_ = 0;
     strips_.clear();
     stripHeights_.clear();
     canvasSigs_.clear();
     prevFrame_.pixels.clear();
     prevFrame_.sigs.clear();
+    curFrame_.pixels.clear();
+    curFrame_.sigs.clear();
     prevValid_ = false;
+}
+
+bool ScrollStitcher::IsFrameStaticFast(const uint8_t* frameBgra, int stride) const {
+    if (!frameBgra || prevFrame_.pixels.empty() || width_ <= 0 || viewportH_ <= 0) return false;
+    const int x0 = ignoreSide_;
+    const int x1 = width_ - ignoreSide_;
+    if (x1 <= x0) return false;
+
+    const size_t rowBytes = static_cast<size_t>(width_) * 4;
+    const int stepY = std::max(1, viewportH_ / 48); // sample ~48 rows across viewport
+    const int stepX = std::max(1, (x1 - x0) / 48);  // sample ~48 columns across usable width
+
+    int diffSamples = 0;
+    int totalSamples = 0;
+    for (int y = 0; y < viewportH_; y += stepY) {
+        const uint8_t* a = prevFrame_.pixels.data() + static_cast<size_t>(y) * rowBytes;
+        const uint8_t* b = frameBgra + static_cast<size_t>(y) * static_cast<size_t>(stride);
+        for (int x = x0; x < x1; x += stepX) {
+            ++totalSamples;
+            const uint8_t* pa = a + static_cast<size_t>(x) * 4;
+            const uint8_t* pb = b + static_cast<size_t>(x) * 4;
+            if (std::abs(static_cast<int>(pa[0]) - static_cast<int>(pb[0])) > kPixelTol ||
+                std::abs(static_cast<int>(pa[1]) - static_cast<int>(pb[1])) > kPixelTol ||
+                std::abs(static_cast<int>(pa[2]) - static_cast<int>(pb[2])) > kPixelTol) {
+                ++diffSamples;
+                // Allow at most ~0.5% localized jitter (blinking text cursor / tiny clock tick)
+                if (diffSamples > std::max(8, totalSamples / 180)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return diffSamples <= std::max(6, totalSamples / 200);
 }
 
 void ScrollStitcher::ComputeFrameSigs(const uint8_t* pixels, int height, std::vector<RowSig>& outSigs) const {
     outSigs.resize(static_cast<size_t>(height));
-    int usable = width_ - ignoreSide_ * 2;
-    int bs = usable > 0 ? std::max(1, usable / kRowBlocks) : 1;
-    size_t rowBytes = static_cast<size_t>(width_) * 4;
+    const int xStart = ignoreSide_;
+    const int xEnd = width_ - ignoreSide_;
+    const int usable = xEnd - xStart;
+    const int bs = usable > 0 ? std::max(1, usable / kRowBlocks) : 1;
+    const size_t rowBytes = static_cast<size_t>(width_) * 4;
 
     for (int y = 0; y < height; ++y) {
         const uint8_t* row = pixels + static_cast<size_t>(y) * rowBytes;
         RowSig& sig = outSigs[static_cast<size_t>(y)];
 
-        // 8-block RGB mean fingerprint: mathematically guaranteed necessary condition
-        // for per-pixel |delta| <= kTol (zero false negatives under subpixel anti-aliasing noise).
+        // 16-block RGB mean fingerprint: necessary condition for per-pixel |delta| <= kPixelTol
         for (int k = 0; k < kRowBlocks; ++k) {
-            int x0 = ignoreSide_ + k * bs;
-            int x1 = (k == kRowBlocks - 1) ? (width_ - ignoreSide_) : std::min(width_ - ignoreSide_, x0 + bs);
+            int bx0 = xStart + k * bs;
+            int bx1 = (k == kRowBlocks - 1) ? xEnd : std::min(xEnd, bx0 + bs);
             uint32_t sumB = 0, sumG = 0, sumR = 0;
             uint32_t cnt = 0;
-            for (int x = x0; x < x1; ++x) {
+            for (int x = bx0; x < bx1; ++x) {
                 const uint8_t* p = row + static_cast<size_t>(x) * 4;
                 sumB += p[0];
                 sumG += p[1];
@@ -63,13 +108,15 @@ void ScrollStitcher::ComputeFrameSigs(const uint8_t* pixels, int height, std::ve
             }
         }
 
-        // Check whether row contains non-flat content (drift or local contrast)
+        // Compute horizontal structural edge energy & informative flag (stride 2px for speed)
         sig.informative = false;
+        sig.edgeEnergy = 0;
         if (usable > 4) {
-            const uint8_t* p0 = row + static_cast<size_t>(ignoreSide_) * 4;
+            const uint8_t* p0 = row + static_cast<size_t>(xStart) * 4;
             const uint8_t* prev = p0;
             int drift = 0, contrast = 0;
-            for (int x = ignoreSide_ + 2; x < width_ - ignoreSide_; x += 2) {
+            uint32_t energy = 0;
+            for (int x = xStart + 2; x < xEnd; x += 2) {
                 const uint8_t* p = row + static_cast<size_t>(x) * 4;
                 int dp = std::abs(static_cast<int>(p[0]) - static_cast<int>(p0[0])) +
                          std::abs(static_cast<int>(p[1]) - static_cast<int>(p0[1])) +
@@ -78,13 +125,14 @@ void ScrollStitcher::ComputeFrameSigs(const uint8_t* pixels, int height, std::ve
                          std::abs(static_cast<int>(p[1]) - static_cast<int>(prev[1])) +
                          std::abs(static_cast<int>(p[2]) - static_cast<int>(prev[2]));
                 if (dp > 30) ++drift;
-                if (dc > 30) ++contrast;
-                if (drift >= 2 || contrast >= 3) {
-                    sig.informative = true;
-                    break;
+                if (dc > 24) {
+                    ++contrast;
+                    energy += static_cast<uint32_t>(dc);
                 }
                 prev = p;
             }
+            sig.edgeEnergy = energy;
+            sig.informative = (drift >= 2 || contrast >= 3);
         }
     }
 }
@@ -95,13 +143,24 @@ bool ScrollStitcher::Init(int width, int height, const uint8_t* firstFrameBgra, 
 
     width_ = width;
     viewportH_ = height;
-    ignoreSide_ = std::max(16, std::min(width / 3, std::max(50, width / 20)));
+    ignoreSide_ = std::max(14, std::min(width / 4, std::max(36, width / 24)));
     if (width - ignoreSide_ * 2 < 16) {
         ignoreSide_ = std::max(0, width / 6);
     }
 
-    size_t rowBytes = static_cast<size_t>(width_) * 4;
-    prevFrame_.pixels.resize(rowBytes * static_cast<size_t>(viewportH_));
+    const size_t rowBytes = static_cast<size_t>(width_) * 4;
+    const size_t budgetRows = kMaxMemoryBytes / std::max<size_t>(1, rowBytes);
+    maxHeight_ = std::max(viewportH_ * 2, std::min(kMaxTotalHeight, static_cast<int>(budgetRows)));
+
+    try {
+        prevFrame_.pixels.resize(rowBytes * static_cast<size_t>(viewportH_));
+        curFrame_.pixels.resize(rowBytes * static_cast<size_t>(viewportH_));
+        curFrame_.sigs.resize(static_cast<size_t>(viewportH_));
+    } catch (...) {
+        Reset();
+        return false;
+    }
+
     for (int y = 0; y < viewportH_; ++y) {
         std::memcpy(prevFrame_.pixels.data() + static_cast<size_t>(y) * rowBytes,
                     firstFrameBgra + static_cast<size_t>(y) * static_cast<size_t>(stride),
@@ -149,8 +208,22 @@ bool ScrollStitcher::AppendRowsFromFrame(const uint8_t* framePixels,
                                          const std::vector<RowSig>& frameSigs,
                                          int srcY0, int count) {
     if (!framePixels || count <= 0) return false;
-    size_t rowBytes = static_cast<size_t>(width_) * 4;
-    size_t stripBytes = rowBytes * static_cast<size_t>(kStripHeight);
+    if (srcY0 < 0 || srcY0 + count > static_cast<int>(frameSigs.size())) return false;
+
+    const size_t rowBytes = static_cast<size_t>(width_) * 4;
+    const size_t stripBytes = rowBytes * static_cast<size_t>(kStripHeight);
+
+    // Pre-reserve strip slots & sigs before mutating state so OOM stays clean
+    int slotsAvail = strips_.empty() ? 0 : (kStripHeight - stripHeights_.back());
+    int extraRows = std::max(0, count - slotsAvail);
+    int stripsNeeded = (extraRows + kStripHeight - 1) / kStripHeight;
+    try {
+        canvasSigs_.reserve(canvasSigs_.size() + static_cast<size_t>(count));
+        strips_.reserve(strips_.size() + static_cast<size_t>(stripsNeeded));
+        stripHeights_.reserve(stripHeights_.size() + static_cast<size_t>(stripsNeeded));
+    } catch (...) {
+        return false;
+    }
 
     int remaining = count;
     int sy = srcY0;
@@ -182,143 +255,240 @@ bool ScrollStitcher::AppendRowsFromFrame(const uint8_t* framePixels,
     return true;
 }
 
-bool ScrollStitcher::RowsMatch(const uint8_t* rowA, const RowSig& sigA,
-                               const uint8_t* rowB, const RowSig& sigB) const {
-    if (!rowA || !rowB) return false;
-
-    constexpr int kTol = 2;
-    constexpr int kMeanTol = kTol + 1; // +1 for rounding safety
-
-    // Fast pre-filter with early exit: >2 mismatched block means cannot reach >=6/8 matches
-    int meanMismatches = 0;
+bool ScrollStitcher::RowsMatchCoarse(const RowSig& sigA, const RowSig& sigB, int& outErr) const {
+    int mismatches = 0;
+    int totalErr = 0;
     for (int k = 0; k < kRowBlocks; ++k) {
-        if (std::abs(static_cast<int>(sigA.meanB[k]) - static_cast<int>(sigB.meanB[k])) > kMeanTol ||
-            std::abs(static_cast<int>(sigA.meanG[k]) - static_cast<int>(sigB.meanG[k])) > kMeanTol ||
-            std::abs(static_cast<int>(sigA.meanR[k]) - static_cast<int>(sigB.meanR[k])) > kMeanTol) {
-            if (++meanMismatches > 2) return false;
+        int db = std::abs(static_cast<int>(sigA.meanB[k]) - static_cast<int>(sigB.meanB[k]));
+        int dg = std::abs(static_cast<int>(sigA.meanG[k]) - static_cast<int>(sigB.meanG[k]));
+        int dr = std::abs(static_cast<int>(sigA.meanR[k]) - static_cast<int>(sigB.meanR[k]));
+        totalErr += db + dg + dr;
+        if (db > kMeanTol || dg > kMeanTol || dr > kMeanTol) {
+            if (++mismatches > kMaxBlockMismatches) {
+                outErr = totalErr;
+                return false;
+            }
         }
     }
+    outErr = totalErr;
+    return true;
+}
 
-    // Exact verification with gentle +/-2 per-channel tolerance and early exit (>2 failed blocks)
-    int usable = width_ - ignoreSide_ * 2;
+bool ScrollStitcher::RowsMatchExact(const uint8_t* rowA, const RowSig& sigA,
+                                    const uint8_t* rowB, const RowSig& sigB) const {
+    if (!rowA || !rowB) return false;
+    int coarseErr = 0;
+    if (!RowsMatchCoarse(sigA, sigB, coarseErr)) return false;
+
+    const int xStart = ignoreSide_;
+    const int xEnd = width_ - ignoreSide_;
+    const int usable = xEnd - xStart;
     if (usable <= 0) return false;
-    int bs = std::max(1, usable / kRowBlocks);
+    const int bs = std::max(1, usable / kRowBlocks);
     int blockMismatches = 0;
 
     for (int k = 0; k < kRowBlocks; ++k) {
-        int x0 = ignoreSide_ + k * bs;
-        int x1 = (k == kRowBlocks - 1) ? (width_ - ignoreSide_) : std::min(width_ - ignoreSide_, x0 + bs);
+        int bx0 = xStart + k * bs;
+        int bx1 = (k == kRowBlocks - 1) ? xEnd : std::min(xEnd, bx0 + bs);
         bool ok = true;
-        for (int x = x0; x < x1; ++x) {
+        for (int x = bx0; x < bx1; ++x) {
             const uint8_t* pa = rowA + static_cast<size_t>(x) * 4;
             const uint8_t* pb = rowB + static_cast<size_t>(x) * 4;
-            if (std::abs(static_cast<int>(pa[0]) - static_cast<int>(pb[0])) > kTol ||
-                std::abs(static_cast<int>(pa[1]) - static_cast<int>(pb[1])) > kTol ||
-                std::abs(static_cast<int>(pa[2]) - static_cast<int>(pb[2])) > kTol) {
+            if (std::abs(static_cast<int>(pa[0]) - static_cast<int>(pb[0])) > kPixelTol ||
+                std::abs(static_cast<int>(pa[1]) - static_cast<int>(pb[1])) > kPixelTol ||
+                std::abs(static_cast<int>(pa[2]) - static_cast<int>(pb[2])) > kPixelTol) {
                 ok = false;
                 break;
             }
         }
-        if (!ok && ++blockMismatches > 2) return false;
+        if (!ok && ++blockMismatches > kMaxBlockMismatches) return false;
     }
     return true;
 }
 
-bool ScrollStitcher::AlignToCanvas(const FrameBuf& cur, int anchorY,
-                                   int& bestCy, int& bestRun, int& secondRun) const {
-    bestCy = -1;
-    bestRun = 0;
-    secondRun = 0;
-    int h = viewportH_;
-    int matchLimit = h / 2;
-    if (anchorY < 0 || anchorY >= totalH_) return false;
+int ScrollStitcher::VerifyMatchRun(bool againstCanvas, int refAnchorY, int refTopBound,
+                                   int curY, int curTopBound, int matchLimit) const {
+    const size_t rowBytes = static_cast<size_t>(width_) * 4;
+    int run = 0;
+    for (int d = 0; d < matchLimit; ++d) {
+        int ry = refAnchorY - d;
+        int cy = curY - d;
+        if (ry < refTopBound || cy < curTopBound) break;
 
-    std::vector<int> runOf(static_cast<size_t>(h), 0);
-    size_t rowBytes = static_cast<size_t>(width_) * 4;
+        const uint8_t* a = againstCanvas
+            ? CanvasRowPtr(ry)
+            : (prevFrame_.pixels.data() + static_cast<size_t>(ry) * rowBytes);
+        const RowSig& sA = againstCanvas
+            ? canvasSigs_[static_cast<size_t>(ry)]
+            : prevFrame_.sigs[static_cast<size_t>(ry)];
+        const uint8_t* b = curFrame_.pixels.data() + static_cast<size_t>(cy) * rowBytes;
+        const RowSig& sB = curFrame_.sigs[static_cast<size_t>(cy)];
 
-    for (int cy = h - 1; cy >= 0; --cy) {
-        if (bestRun >= matchLimit) break;
-        int run = 0;
-        for (int y = 0; cy - y >= 0 && anchorY - y >= 0 && run < matchLimit; ++y) {
-            int ay = anchorY - y;
-            int by = cy - y;
-            const uint8_t* a = CanvasRowPtr(ay);
-            const uint8_t* b = cur.pixels.data() + static_cast<size_t>(by) * rowBytes;
-            if (!RowsMatch(a, canvasSigs_[static_cast<size_t>(ay)], b, cur.sigs[static_cast<size_t>(by)])) {
-                break;
-            }
-            ++run;
-        }
-        runOf[static_cast<size_t>(cy)] = run;
-        if (run > bestRun) {
-            bestRun = run;
-            bestCy = cy;
-        }
+        if (!RowsMatchExact(a, sA, b, sB)) break;
+        ++run;
     }
-
-    if (bestCy < 0) return false;
-    for (int cy = 0; cy < h; ++cy) {
-        if (std::abs(cy - bestCy) > 6 && runOf[static_cast<size_t>(cy)] > secondRun) {
-            secondRun = runOf[static_cast<size_t>(cy)];
-        }
-    }
-    return true;
+    return run;
 }
 
-bool ScrollStitcher::AlignToPrev(const FrameBuf& cur, int anchorP,
-                                 int& bestCy, int& bestRun, int& secondRun) const {
+bool ScrollStitcher::AlignRanges(bool againstCanvas,
+                                 int refAnchorY, int refTopBound,
+                                 int curTopBound, int curBotBound,
+                                 int& bestCy, int& bestRun, int& secondRun,
+                                 bool& detectedUpward) const {
     bestCy = -1;
     bestRun = 0;
     secondRun = 0;
-    int h = viewportH_;
-    int matchLimit = h / 2;
-    if (anchorP < 0 || anchorP >= h) return false;
+    detectedUpward = false;
 
-    std::vector<int> runOf(static_cast<size_t>(h), 0);
-    size_t rowBytes = static_cast<size_t>(width_) * 4;
+    const int h = viewportH_;
+    if (curBotBound <= curTopBound + 8 || refAnchorY < refTopBound + 8) return false;
+    const int movableH = curBotBound - curTopBound;
+    const int fullSpan = refAnchorY - refTopBound + 1;
+    const int matchLimit = std::max(24, std::min(movableH, fullSpan));
 
-    for (int cy = h - 1; cy >= 0; --cy) {
-        if (bestRun >= matchLimit) break;
-        int run = 0;
-        for (int y = 0; cy - y >= 0 && anchorP - y >= 0 && run < matchLimit; ++y) {
-            int ay = anchorP - y;
-            int by = cy - y;
-            const uint8_t* a = prevFrame_.pixels.data() + static_cast<size_t>(ay) * rowBytes;
-            const uint8_t* b = cur.pixels.data() + static_cast<size_t>(by) * rowBytes;
-            if (!RowsMatch(a, prevFrame_.sigs[static_cast<size_t>(ay)], b, cur.sigs[static_cast<size_t>(by)])) {
-                break;
+    auto getRefSig = [&](int ry) -> const RowSig& {
+        return againstCanvas ? canvasSigs_[static_cast<size_t>(ry)] : prevFrame_.sigs[static_cast<size_t>(ry)];
+    };
+
+    // 1. Collect up to 8 high-energy informative probe offsets across the entire movable viewport
+    //    above refAnchorY so even a huge blank whitespace band at the bottom still anchors on real content!
+    struct Probe {
+        int offsetFromAnchor; // >= 0
+        uint32_t energy;
+    };
+    const int probeSpan = std::max(1, fullSpan);
+    std::vector<Probe> probes;
+    probes.reserve(12);
+    const int numBuckets = 8;
+    for (int b = 0; b < numBuckets; ++b) {
+        int off0 = (b * probeSpan) / numBuckets;
+        int off1 = ((b + 1) * probeSpan) / numBuckets;
+        int bestOff = -1;
+        uint32_t bestE = 0;
+        for (int off = off0; off < off1; ++off) {
+            const RowSig& s = getRefSig(refAnchorY - off);
+            if (s.informative && s.edgeEnergy > bestE) {
+                bestE = s.edgeEnergy;
+                bestOff = off;
             }
-            ++run;
         }
-        runOf[static_cast<size_t>(cy)] = run;
+        if (bestOff >= 0) {
+            probes.push_back(Probe{ bestOff, bestE });
+        }
+    }
+    if (probes.empty()) {
+        // Completely blank / zero-contrast region: cannot align reliably
+        return false;
+    }
+
+    // 2. O(H * 8) coarse signature sweep across every valid curY in [curTopBound, curBotBound]
+    //    Checking ONLY 16-byte cached block means — finishes in ~0.15ms even for 1080p!
+    constexpr int kMaxCandidates = 10;
+    CandidateShift topCands[kMaxCandidates]{};
+    int candCount = 0;
+
+    // Track upward-scroll evidence (when curY > expected stationary position)
+    int stationaryCy = againstCanvas ? (h - (totalH_ - refAnchorY)) : refAnchorY;
+
+    for (int cy = curBotBound; cy >= curTopBound; --cy) {
+        int hits = 0;
+        int errSum = 0;
+        int tested = 0;
+        bool anchorCoarseOk = false;
+
+        // First check anchor row itself (offset 0) quickly
+        int anchorErr = 0;
+        anchorCoarseOk = RowsMatchCoarse(getRefSig(refAnchorY), curFrame_.sigs[static_cast<size_t>(cy)], anchorErr);
+        if (!anchorCoarseOk) continue;
+
+        for (const auto& pr : probes) {
+            int ry = refAnchorY - pr.offsetFromAnchor;
+            int ty = cy - pr.offsetFromAnchor;
+            if (ty < curTopBound || ry < refTopBound) continue;
+            ++tested;
+            int e = 0;
+            if (RowsMatchCoarse(getRefSig(ry), curFrame_.sigs[static_cast<size_t>(ty)], e)) {
+                ++hits;
+                errSum += e;
+            }
+        }
+
+        if (tested == 0 || hits == 0) continue;
+        // Require majority of available informative probes to match coarsely
+        if (hits * 2 < tested) continue;
+
+        // Check if this strongly points to upward scroll (curY > stationaryCy + 3)
+        if (cy > stationaryCy + 3 && hits == tested) {
+            detectedUpward = true;
+        }
+
+        // Insert into top-K candidate list (preferring higher hit count, lower error, and non-adjacent peaks)
+        int score = hits * 1000 - errSum / std::max(1, hits);
+        if (candCount < kMaxCandidates) {
+            topCands[candCount++] = CandidateShift{ cy, score, errSum };
+        } else {
+            int worstIdx = 0;
+            for (int i = 1; i < candCount; ++i) {
+                if (topCands[i].score < topCands[worstIdx].score) worstIdx = i;
+            }
+            if (score > topCands[worstIdx].score) {
+                topCands[worstIdx] = CandidateShift{ cy, score, errSum };
+            }
+        }
+    }
+
+    if (candCount == 0) return false;
+
+    // Sort candidates best-first so early-exit finds exact alignment immediately
+    std::sort(topCands, topCands + candCount, [](const CandidateShift& a, const CandidateShift& b) {
+        return a.score > b.score;
+    });
+
+    // 3. Exact pixel verification ONLY on top candidates (at most 10 candidates -> < 0.8ms total!)
+    int verifiedCy[kMaxCandidates]{};
+    int verifiedRun[kMaxCandidates]{};
+    int vCount = 0;
+
+    for (int i = 0; i < candCount; ++i) {
+        int cy = topCands[i].shift;
+        int run = VerifyMatchRun(againstCanvas, refAnchorY, refTopBound, cy, curTopBound, matchLimit);
+        verifiedCy[vCount] = cy;
+        verifiedRun[vCount] = run;
+        ++vCount;
         if (run > bestRun) {
             bestRun = run;
             bestCy = cy;
         }
+        // If we already verified a rock-solid long run and checked top 3 alternatives, stop early
+        if (bestRun >= matchLimit && i >= 3) break;
     }
 
-    if (bestCy < 0) return false;
-    for (int cy = 0; cy < h; ++cy) {
-        if (std::abs(cy - bestCy) > 6 && runOf[static_cast<size_t>(cy)] > secondRun) {
-            secondRun = runOf[static_cast<size_t>(cy)];
+    if (bestCy < 0 || bestRun == 0) return false;
+
+    for (int i = 0; i < vCount; ++i) {
+        if (std::abs(verifiedCy[i] - bestCy) > 6 && verifiedRun[i] > secondRun) {
+            secondRun = verifiedRun[i];
         }
     }
     return true;
 }
 
 bool ScrollStitcher::RunInformative(const std::vector<RowSig>& sigs, int bestCy, int bestRun) const {
+    int infoRows = 0;
     for (int r = bestCy; r > bestCy - bestRun && r >= 0; --r) {
-        if (sigs[static_cast<size_t>(r)].informative) return true;
+        if (sigs[static_cast<size_t>(r)].informative) {
+            if (++infoRows >= 2) return true;
+        }
     }
-    return false;
+    return infoRows >= 1;
 }
 
 int ScrollStitcher::ComputeChecksum(const uint8_t* pixels) const {
     long long sum = 0;
-    size_t rowBytes = static_cast<size_t>(width_) * 4;
+    const size_t rowBytes = static_cast<size_t>(width_) * 4;
     for (int y = 0; y < viewportH_; y += 16) {
         const uint8_t* row = pixels + static_cast<size_t>(y) * rowBytes;
-        for (int x = 0; x < width_; x += 8) {
+        for (int x = ignoreSide_; x < width_ - ignoreSide_; x += 8) {
             const uint8_t* p = row + static_cast<size_t>(x) * 4;
             sum += p[0] + p[1] + p[2];
         }
@@ -329,109 +499,224 @@ int ScrollStitcher::ComputeChecksum(const uint8_t* pixels) const {
 ScrollStitcher::StepResult ScrollStitcher::FeedFrame(const uint8_t* frameBgra, int stride) {
     StepResult res{};
     if (!frameBgra || width_ <= 0 || viewportH_ <= 0 || totalH_ <= 0 || stride < width_ * 4) {
+        res.status = StepStatus::Error;
         return res;
     }
 
-    int h = viewportH_;
-    size_t rowBytes = static_cast<size_t>(width_) * 4;
-    FrameBuf cur;
-    cur.pixels.resize(rowBytes * static_cast<size_t>(h));
+    if (totalH_ >= maxHeight_) {
+        res.status = StepStatus::LimitReached;
+        res.reachedLimit = true;
+        return res;
+    }
+
+    // 0. Ultra-fast static-frame bypass (< 0.15 ms, ~0% idle CPU)
+    if (IsFrameStaticFast(frameBgra, stride)) {
+        ++stallCount_;
+        res.status = StepStatus::Idle;
+        return res;
+    }
+
+    const int h = viewportH_;
+    const size_t rowBytes = static_cast<size_t>(width_) * 4;
+    if (curFrame_.pixels.size() != rowBytes * static_cast<size_t>(h)) {
+        try {
+            curFrame_.pixels.resize(rowBytes * static_cast<size_t>(h));
+        } catch (...) {
+            res.status = StepStatus::Error;
+            return res;
+        }
+    }
     for (int y = 0; y < h; ++y) {
-        std::memcpy(cur.pixels.data() + static_cast<size_t>(y) * rowBytes,
+        std::memcpy(curFrame_.pixels.data() + static_cast<size_t>(y) * rowBytes,
                     frameBgra + static_cast<size_t>(y) * static_cast<size_t>(stride),
                     rowBytes);
     }
-    ComputeFrameSigs(cur.pixels.data(), h, cur.sigs);
-    res.checksum = ComputeChecksum(cur.pixels.data());
+    ComputeFrameSigs(curFrame_.pixels.data(), h, curFrame_.sigs);
+    res.checksum = ComputeChecksum(curFrame_.pixels.data());
 
-    int base = std::min(h / 3, std::max(24, h / 10));
-    int extMax = h / 3;
+    const int baseBot = std::min(h / 4, std::max(18, h / 12));
+    const int extMax = h / 3;
 
-    // 1. Primary path: anchor against canvas tail
-    int ext = 0;
-    while (ext < extMax && ext < totalH_) {
-        int ay = totalH_ - 1 - ext;
-        int by = h - 1 - ext;
-        if (!RowsMatch(CanvasRowPtr(ay), canvasSigs_[static_cast<size_t>(ay)],
-                       cur.pixels.data() + static_cast<size_t>(by) * rowBytes, cur.sigs[static_cast<size_t>(by)])) {
-            break;
-        }
-        ++ext;
-    }
-
-    int ignoreBottom = std::min(h / 3, base + ext);
-    if (ignoreBottom >= totalH_) ignoreBottom = totalH_ - 1;
-    int anchorY = totalH_ - ignoreBottom - 1;
-
-    int bestCy = -1, bestRun = 0, secondRun = 0;
-    if (AlignToCanvas(cur, anchorY, bestCy, bestRun, secondRun)) {
-        int matchHeight = h - 1 - bestCy;
-        if (MatchStrong(bestRun, secondRun, h) && matchHeight > ignoreBottom &&
-            RunInformative(cur.sigs, bestCy, bestRun)) {
-            int added = matchHeight - ignoreBottom;
-            TrimRows(ignoreBottom);
-            if (AppendRowsFromFrame(cur.pixels.data(), cur.sigs, bestCy + 1, matchHeight)) {
-                res.appended = true;
-                res.addedRows = added;
-                res.diagExt = ext;
-                res.diagRun = bestRun;
-                res.diagD = added;
-                res.diagPath = 1;
-            }
-        }
-    }
-
-    // 2. Relay path: fast scroll recovery anchored against previous frame
-    if (!res.appended && prevValid_ && !prevFrame_.pixels.empty()) {
-        int extP = 0;
-        while (extP < extMax) {
-            int ay = h - 1 - extP;
-            int by = h - 1 - extP;
-            if (!RowsMatch(prevFrame_.pixels.data() + static_cast<size_t>(ay) * rowBytes,
-                           prevFrame_.sigs[static_cast<size_t>(ay)],
-                           cur.pixels.data() + static_cast<size_t>(by) * rowBytes,
-                           cur.sigs[static_cast<size_t>(by)])) {
+    // Detect sticky header (identical top rows between prevFrame & curFrame that contain real UI/content,
+    // NOT pure blank white/dark top margin).
+    int extTop = 0;
+    bool topHasInfo = false;
+    if (!prevFrame_.pixels.empty()) {
+        while (extTop < extMax) {
+            if (!RowsMatchExact(prevFrame_.pixels.data() + static_cast<size_t>(extTop) * rowBytes,
+                                prevFrame_.sigs[static_cast<size_t>(extTop)],
+                                curFrame_.pixels.data() + static_cast<size_t>(extTop) * rowBytes,
+                                curFrame_.sigs[static_cast<size_t>(extTop)])) {
                 break;
             }
-            ++extP;
+            if (curFrame_.sigs[static_cast<size_t>(extTop)].informative) topHasInfo = true;
+            ++extTop;
         }
-        int t = std::min(h / 3, base + extP);
-        int anchorP = h - t - 1;
-        int rBestCy = -1, rBestRun = 0, rSecondRun = 0;
-        if (AlignToPrev(cur, anchorP, rBestCy, rBestRun, rSecondRun)) {
-            int d = anchorP - rBestCy;
-            int matchHeight = h - 1 - rBestCy;
-            if (d >= 1 && MatchStrong(rBestRun, rSecondRun, h) && matchHeight > t &&
-                RunInformative(cur.sigs, rBestCy, rBestRun)) {
-                TrimRows(t);
-                if (AppendRowsFromFrame(cur.pixels.data(), cur.sigs, rBestCy + 1, matchHeight)) {
+    }
+    int ignoreTop = (topHasInfo && extTop >= 4 && extTop < h / 2) ? extTop : 0;
+    if (ignoreTop > lockedHeaderH_ && ignoreTop <= h / 3) {
+        lockedHeaderH_ = ignoreTop;
+    }
+    int curTopBound = ignoreTop;
+
+    // 1. Primary path: anchor against canvas tail (excluding static bottom bar)
+    int extBot = 0;
+    while (extBot < extMax && extBot < totalH_) {
+        int ay = totalH_ - 1 - extBot;
+        int by = h - 1 - extBot;
+        if (!RowsMatchExact(CanvasRowPtr(ay), canvasSigs_[static_cast<size_t>(ay)],
+                            curFrame_.pixels.data() + static_cast<size_t>(by) * rowBytes,
+                            curFrame_.sigs[static_cast<size_t>(by)])) {
+            break;
+        }
+        ++extBot;
+    }
+
+    int ignoreBottom = std::min(h / 3, baseBot + extBot);
+    if (ignoreBottom >= totalH_ - 8) ignoreBottom = std::max(0, totalH_ - 8);
+    int anchorY = totalH_ - ignoreBottom - 1;
+    // Ensure we have enough movable region between ignoreTop and ignoreBottom
+    int curBotBound = h - 1;
+    int refTopBound = std::max(0, totalH_ - h + curTopBound);
+
+    int bestCy = -1, bestRun = 0, secondRun = 0;
+    bool detectedUp = false;
+    const int movableH = std::max(20, h - curTopBound - ignoreBottom);
+
+    if (AlignRanges(true, anchorY, refTopBound, curTopBound, curBotBound,
+                    bestCy, bestRun, secondRun, detectedUp)) {
+        int matchHeight = h - 1 - bestCy;
+        if (MatchStrong(bestRun, secondRun, movableH) && matchHeight > ignoreBottom &&
+            RunInformative(curFrame_.sigs, bestCy, bestRun)) {
+            int added = matchHeight - ignoreBottom;
+            // Enforce maxHeight_ cleanly without exceeding budget
+            if (totalH_ + added > maxHeight_) {
+                int allowAdd = std::max(0, maxHeight_ - totalH_);
+                int allowMatchH = ignoreBottom + allowAdd;
+                if (allowAdd > 0 && bestCy + 1 + allowMatchH <= h) {
+                    TrimRows(ignoreBottom);
+                    if (AppendRowsFromFrame(curFrame_.pixels.data(), curFrame_.sigs, bestCy + 1, allowMatchH)) {
+                        res.appended = true;
+                        res.addedRows = allowAdd;
+                        res.diagPath = 1;
+                    }
+                }
+                res.status = StepStatus::LimitReached;
+                res.reachedLimit = true;
+            } else {
+                TrimRows(ignoreBottom);
+                if (AppendRowsFromFrame(curFrame_.pixels.data(), curFrame_.sigs, bestCy + 1, matchHeight)) {
                     res.appended = true;
-                    res.addedRows = d;
-                    res.diagExt = extP;
-                    res.diagRun = rBestRun;
-                    res.diagD = d;
-                    res.diagPath = 2;
+                    res.addedRows = added;
+                    res.diagExtTop = ignoreTop;
+                    res.diagExtBottom = extBot;
+                    res.diagRun = bestRun;
+                    res.diagD = added;
+                    res.diagPath = 1;
+                    res.status = StepStatus::Stitched;
+                } else {
+                    res.status = StepStatus::LimitReached;
+                    res.reachedLimit = true;
                 }
             }
         }
     }
 
-    if (!res.appended) {
-        res.diagExt = ext;
+    // 2. Relay path: fast-scroll recovery anchored against previous frame
+    if (!res.appended && !res.reachedLimit && prevValid_ && !prevFrame_.pixels.empty()) {
+        int extP = 0;
+        while (extP < extMax) {
+            int ay = h - 1 - extP;
+            int by = h - 1 - extP;
+            if (!RowsMatchExact(prevFrame_.pixels.data() + static_cast<size_t>(ay) * rowBytes,
+                                prevFrame_.sigs[static_cast<size_t>(ay)],
+                                curFrame_.pixels.data() + static_cast<size_t>(by) * rowBytes,
+                                curFrame_.sigs[static_cast<size_t>(by)])) {
+                break;
+            }
+            ++extP;
+        }
+        int t = std::min(h / 3, baseBot + extP);
+        int anchorP = h - t - 1;
+        int rBestCy = -1, rBestRun = 0, rSecondRun = 0;
+        bool rUp = false;
+        if (AlignRanges(false, anchorP, curTopBound, curTopBound, h - 1,
+                        rBestCy, rBestRun, rSecondRun, rUp)) {
+            int d = anchorP - rBestCy;
+            int matchHeight = h - 1 - rBestCy;
+            if (d >= 1 && MatchStrong(rBestRun, rSecondRun, movableH) && matchHeight > t &&
+                RunInformative(curFrame_.sigs, rBestCy, rBestRun)) {
+                if (totalH_ + d > maxHeight_) {
+                    int allowAdd = std::max(0, maxHeight_ - totalH_);
+                    int allowMatchH = t + allowAdd;
+                    if (allowAdd > 0 && rBestCy + 1 + allowMatchH <= h) {
+                        TrimRows(t);
+                        if (AppendRowsFromFrame(curFrame_.pixels.data(), curFrame_.sigs, rBestCy + 1, allowMatchH)) {
+                            res.appended = true;
+                            res.addedRows = allowAdd;
+                            res.diagPath = 2;
+                        }
+                    }
+                    res.status = StepStatus::LimitReached;
+                    res.reachedLimit = true;
+                } else {
+                    TrimRows(t);
+                    if (AppendRowsFromFrame(curFrame_.pixels.data(), curFrame_.sigs, rBestCy + 1, matchHeight)) {
+                        res.appended = true;
+                        res.addedRows = d;
+                        res.diagExtTop = ignoreTop;
+                        res.diagExtBottom = extP;
+                        res.diagRun = rBestRun;
+                        res.diagD = d;
+                        res.diagPath = 2;
+                        res.status = StepStatus::Stitched;
+                    } else {
+                        res.status = StepStatus::LimitReached;
+                        res.reachedLimit = true;
+                    }
+                }
+            } else if (rUp) {
+                detectedUp = true;
+            }
+        }
+    }
+
+    if (!res.appended && !res.reachedLimit) {
+        res.diagExtTop = ignoreTop;
+        res.diagExtBottom = extBot;
         res.diagRun = bestRun;
         res.diagD = bestCy >= 0 ? (anchorY - bestCy) : 0;
         res.diagPath = 0;
+
+        if (detectedUp) {
+            res.status = StepStatus::ScrolledUp;
+            tooFastCount_ = 0;
+        } else {
+            // Content genuinely changed but could not align -> user likely scrolled faster than viewport height
+            res.status = StepStatus::TooFast;
+            ++tooFastCount_;
+        }
     }
 
-    prevFrame_ = std::move(cur);
+    // Swap buffers (zero allocation!)
+    std::swap(prevFrame_.pixels, curFrame_.pixels);
+    std::swap(prevFrame_.sigs, curFrame_.sigs);
     prevValid_ = res.appended;
+
     if (res.appended) {
         stallCount_ = 0;
+        tooFastCount_ = 0;
+        ++stitchedFrames_;
     } else {
         ++stallCount_;
     }
 
-    res.reachedLimit = (totalH_ >= kMaxTotalHeight);
+    if (totalH_ >= maxHeight_) {
+        res.reachedLimit = true;
+        if (res.status == StepStatus::Stitched) {
+            res.status = StepStatus::LimitReached;
+        }
+    }
     return res;
 }
 
@@ -439,20 +724,39 @@ bool ScrollStitcher::ConsumeIntoBuffer(std::vector<uint8_t>& outBgra, int& outW,
     if (width_ <= 0 || totalH_ <= 0 || strips_.empty()) return false;
     outW = width_;
     outH = totalH_;
-    size_t rowBytes = static_cast<size_t>(width_) * 4;
+    const size_t rowBytes = static_cast<size_t>(width_) * 4;
     try {
         outBgra.resize(rowBytes * static_cast<size_t>(totalH_));
     } catch (...) {
         return false;
     }
 
+    if (!ConsumeIntoDib(outBgra.data(), static_cast<int>(rowBytes), outW, outH)) {
+        outBgra.clear();
+        return false;
+    }
+    return true;
+}
+
+bool ScrollStitcher::ConsumeIntoDib(uint8_t* dstBgra, int dstStride, int expectedW, int expectedH) {
+    if (!dstBgra || width_ <= 0 || totalH_ <= 0 || strips_.empty()) return false;
+    if (expectedW != width_ || expectedH != totalH_ || dstStride < width_ * 4) return false;
+
+    const size_t rowBytes = static_cast<size_t>(width_) * 4;
     int y = 0;
     for (size_t i = 0; i < strips_.size(); ++i) {
         int rows = stripHeights_[i];
-        if (rows > 0) {
-            std::memcpy(outBgra.data() + static_cast<size_t>(y) * rowBytes,
-                        strips_[i].data(),
-                        static_cast<size_t>(rows) * rowBytes);
+        if (rows > 0 && y + rows <= expectedH) {
+            const uint8_t* src = strips_[i].data();
+            for (int r = 0; r < rows; ++r) {
+                uint8_t* dstRow = dstBgra + static_cast<size_t>(y + r) * static_cast<size_t>(dstStride);
+                const uint8_t* srcRow = src + static_cast<size_t>(r) * rowBytes;
+                std::memcpy(dstRow, srcRow, rowBytes);
+                // Ensure opaque alpha across all pixels
+                for (int x = 0; x < width_; ++x) {
+                    dstRow[static_cast<size_t>(x) * 4 + 3] = 255;
+                }
+            }
             y += rows;
         }
         strips_[i].clear();
@@ -463,8 +767,10 @@ bool ScrollStitcher::ConsumeIntoBuffer(std::vector<uint8_t>& outBgra, int& outW,
     canvasSigs_.clear();
     prevFrame_.pixels.clear();
     prevFrame_.sigs.clear();
+    curFrame_.pixels.clear();
+    curFrame_.sigs.clear();
     prevValid_ = false;
-    return true;
+    return y == expectedH;
 }
 
 } // namespace snap

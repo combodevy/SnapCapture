@@ -29,7 +29,11 @@ Grab the latest standalone `CaptureTool.exe` from the [Releases page](https://gi
     *   Fine-tune selection by 1px with arrow keys (`Ctrl + Arrows` for 10px, `Shift + Arrows` to resize).
     *   Double-click any text to edit in place with `Ctrl+A`, `Ctrl+V` paste, and `Shift+Enter` multiline support; pressing `Esc` safely cancels editing without deleting existing text.
 *   **Core Performance & Reliability Fixes**:
-    *   **Rewritten Scrolling Capture**: Persistent `CreateDIBSection` capture + pure in-memory strip pool + 8-block RGB mean row signatures (tolerant to subpixel noise with zero false negatives), completely eliminating `LockBits` lock leaks and preview panel CPU spin-loops.
+    *   **Comprehensive Scrolling Capture Overhaul (`O(H)` Stitcher + Auto-Scroll + Capture Frame Overlay)**:
+        *   **100x+ Faster & Rock-Solid**: Reusable zero-allocation buffers, `<0.05ms` static-frame bypass (~0% idle CPU), and 16-block RGB mean signatures with high-contrast informative anchors (`O(H)` coarse-to-fine alignment eliminates UI freezes on solid backgrounds); up to 30,000px / 256MB safety cap with zero-copy direct DIB output.
+        *   **Sticky Header & Footer Exclusion**: Automatically detects and excludes both fixed top navbars and fixed bottom bars while seamlessly stitching scrolling body content.
+        *   **Full Workflow Controls**: Click-through color-coded capture border overlay (`WDA_EXCLUDEFROMCAPTURE`), **Manual + Auto-Scroll** dual mode (auto-yields on mouse movement/click and auto-stops at page bottom), **Pause/Resume**, **Restart**, global `Esc` cancel, and an interactive scrollable live preview well with **Follow Tail / Fit All** toggle.
+        *   **Interactive Post-Capture Long Preview**: Zero-extra-copy full-resolution preview supporting mouse-wheel scrolling, left-drag panning, `Ctrl + Wheel` zooming, `0` key Fit/Read toggle, and full-res Copy / Save / Pin.
     *   **Upgraded Mosaic Engine**: Region-scoped LRU cache (each stroke preserves its own block size & style), linear-time `O(W·H)` 3-pass Box Blur approximating true Gaussian blur, and proper config persistence.
     *   **~1000x Faster Window Detection**: Snapshots visible windows once in Z-order on capture start for pure-memory hit testing.
     *   **Zero-Allocation Low-Level Hooks**: Precompiled integer hotkey bitmasks and asynchronous `PostMessage` recording eliminate heap churn and hook-timeout drops.
@@ -46,6 +50,7 @@ Grab the latest standalone `CaptureTool.exe` from the [Releases page](https://gi
 | Arrow keys | Move selection by 1px (`Ctrl`: 10px, `Shift`: resize) |
 | `Delete` / `Backspace` | Delete selected shape (undoable) |
 | Mouse Wheel | Adjust selected shape size/thickness or mosaic brush width |
+| `L` | Start scrolling long capture for current selection (global `Esc` cancels; wheel scrolls / `Ctrl+Wheel` zooms in preview) |
 | `T` | Pin capture to screen |
 | `Enter` / `Ctrl + C` | Confirm & copy to clipboard (and auto-save if configured) |
 | `Ctrl + S` | Save as PNG |

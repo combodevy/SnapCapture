@@ -182,18 +182,33 @@ LRESULT CALLBACK PinWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             GetClientRect(hWnd, &rc);
             int w = rc.right - rc.left;
             int h = rc.bottom - rc.top;
-            if (w > 0 && h > 0 && pin->gdiBmp) {
+            if (w > 0 && h > 0 && (pin->gdiBmp || pin->hBmp)) {
                 HDC memDC = CreateCompatibleDC(hdc);
                 HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
                 HGDIOBJ old = SelectObject(memDC, memBmp);
 
+                if (!pin->gdiBmp && pin->hBmp) {
+                    // Fallback for giant long-capture bitmaps where GDI+ Bitmap::FromHBITMAP failed
+                    HDC srcDC = CreateCompatibleDC(hdc);
+                    if (srcDC) {
+                        HGDIOBJ oldSrc = SelectObject(srcDC, pin->hBmp);
+                        SetStretchBltMode(memDC, HALFTONE);
+                        SetBrushOrgEx(memDC, 0, 0, nullptr);
+                        StretchBlt(memDC, 0, 0, w, h, srcDC, 0, 0, pin->origW, pin->origH, SRCCOPY);
+                        SelectObject(srcDC, oldSrc);
+                        DeleteDC(srcDC);
+                    }
+                }
+
                 {
                     using namespace Gdiplus;
                     Graphics g(memDC);
-                    g.SetInterpolationMode(pin->scale >= 1.5f ? InterpolationModeNearestNeighbor
-                                                              : InterpolationModeHighQualityBicubic);
-                    g.SetPixelOffsetMode(PixelOffsetModeHalf);
-                    g.DrawImage(pin->gdiBmp.get(), Rect(0, 0, w, h), 0, 0, pin->origW, pin->origH, UnitPixel);
+                    if (pin->gdiBmp) {
+                        g.SetInterpolationMode(pin->scale >= 1.5f ? InterpolationModeNearestNeighbor
+                                                                  : InterpolationModeHighQualityBicubic);
+                        g.SetPixelOffsetMode(PixelOffsetModeHalf);
+                        g.DrawImage(pin->gdiBmp.get(), Rect(0, 0, w, h), 0, 0, pin->origW, pin->origH, UnitPixel);
+                    }
 
                     // Crisp frame border (brand blue on hover/focus, subtle dark gray otherwise)
                     bool focused = (GetActiveWindow() == hWnd);
@@ -386,11 +401,11 @@ bool CreatePinWindow(HBITMAP hBmp, POINT screenTopLeft, bool takeOwnership) {
     pin->hBmp = ownedBmp;
     pin->origW = bm.bmWidth;
     pin->origH = bm.bmHeight;
+    // Try GDI+ wrapper for crisp bicubic scaling; if giant long bitmap exceeds GDI+ limits,
+    // keep gdiBmp=nullptr and WM_PAINT seamlessly falls back to HALFTONE StretchBlt from hBmp.
     pin->gdiBmp.reset(Gdiplus::Bitmap::FromHBITMAP(ownedBmp, nullptr));
-    if (!pin->gdiBmp || pin->gdiBmp->GetLastStatus() != Gdiplus::Ok) {
-        DeleteObject(ownedBmp);
-        delete pin;
-        return false;
+    if (pin->gdiBmp && pin->gdiBmp->GetLastStatus() != Gdiplus::Ok) {
+        pin->gdiBmp.reset();
     }
 
     // Fit very large / long screenshots comfortably within the monitor initially

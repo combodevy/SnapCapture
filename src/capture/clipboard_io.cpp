@@ -56,14 +56,20 @@ std::unique_ptr<Gdiplus::Bitmap> CreateOpaqueGdiplusBitmap(HBITMAP hBmp) {
     if (bd.Stride == dibStride) {
         GetDIBits(hDC, hBmp, 0, static_cast<UINT>(h), bd.Scan0, &bmi, DIB_RGB_COLORS);
     } else {
-        std::vector<uint8_t> tmp(static_cast<size_t>(dibStride) * static_cast<size_t>(h));
-        if (GetDIBits(hDC, hBmp, 0, static_cast<UINT>(h), tmp.data(), &bmi, DIB_RGB_COLORS)) {
-            int copyBytes = w * 3;
-            for (int y = 0; y < h; ++y) {
-                std::memcpy(static_cast<uint8_t*>(bd.Scan0) + static_cast<size_t>(y) * static_cast<size_t>(bd.Stride),
-                            tmp.data() + static_cast<size_t>(y) * static_cast<size_t>(dibStride),
-                            static_cast<size_t>(copyBytes));
+        try {
+            std::vector<uint8_t> tmp(static_cast<size_t>(dibStride) * static_cast<size_t>(h));
+            if (GetDIBits(hDC, hBmp, 0, static_cast<UINT>(h), tmp.data(), &bmi, DIB_RGB_COLORS)) {
+                int copyBytes = w * 3;
+                for (int y = 0; y < h; ++y) {
+                    std::memcpy(static_cast<uint8_t*>(bd.Scan0) + static_cast<size_t>(y) * static_cast<size_t>(bd.Stride),
+                                tmp.data() + static_cast<size_t>(y) * static_cast<size_t>(dibStride),
+                                static_cast<size_t>(copyBytes));
+                }
             }
+        } catch (...) {
+            ReleaseDC(nullptr, hDC);
+            out->UnlockBits(&bd);
+            return nullptr;
         }
     }
     ReleaseDC(nullptr, hDC);
