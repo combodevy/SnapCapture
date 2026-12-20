@@ -386,7 +386,7 @@ void ScrollCaptureSession::UpdateFrameOverlayVisual() {
         if (paused_) {
             frameCol = Color(240, 245, 166, 35);
             stateLabel = L"已暂停";
-        } else if (lastStep_.status == ScrollStitcher::StepStatus::TooFast && stitcher_.TooFastCount() >= 2) {
+        } else if (lastStep_.status == ScrollStitcher::StepStatus::TooFast && stitcher_.TooFastCount() >= 3) {
             frameCol = Color(240, 245, 166, 35);
             stateLabel = L"滚动过快";
         } else if (borderFlashActive_) {
@@ -642,7 +642,7 @@ void ScrollCaptureSession::ToggleAutoScroll() {
     statusOverride_ = L"正在自动滚动，移动鼠标或点击即可随时接管";
     statusOverrideExpireTick_ = GetTickCount() + 2600;
     if (hPanel_) {
-        SetTimer(hPanel_, kTimerAutoScroll, 230, nullptr);
+        SetTimer(hPanel_, kTimerAutoScroll, 240, nullptr);
         InvalidateRect(hPanel_, nullptr, FALSE);
     }
     UpdateFrameOverlayVisual();
@@ -699,11 +699,11 @@ void ScrollCaptureSession::AutoScrollTick() {
         return;
     }
 
-    // Dispatch smooth downward mouse wheel input
+    // Dispatch smooth downward mouse wheel input (-180 = -1.5 notches so small viewports stay well overlapped)
     INPUT inp{};
     inp.type = INPUT_MOUSE;
     inp.mi.dwFlags = MOUSEEVENTF_WHEEL;
-    inp.mi.mouseData = static_cast<DWORD>(-2 * WHEEL_DELTA);
+    inp.mi.mouseData = static_cast<DWORD>(-180);
     SendInput(1, &inp, sizeof(inp));
     ++autoMovedTicks_;
     ++autoStallTicks_;
@@ -799,7 +799,7 @@ void ScrollCaptureSession::PollStep() {
     } else {
         // Only repaint when visible status transitions (eliminates 11Hz wasted idle GDI+ repaints!)
         int curStallState = 0;
-        if (step.status == ScrollStitcher::StepStatus::TooFast && stitcher_.TooFastCount() >= 2) {
+        if (step.status == ScrollStitcher::StepStatus::TooFast && stitcher_.TooFastCount() >= 3) {
             curStallState = 2; // too fast warning
         } else if (stitcher_.StallCount() >= 26 && stitcher_.StitchedFrames() > 0) {
             curStallState = 1; // likely reached bottom
@@ -968,7 +968,7 @@ void ScrollCaptureSession::PaintPanel(HWND hWnd, HDC hdc) {
         // Live status indicator dot
         Color dotCol(255, 0, 174, 255);
         if (paused_) dotCol = Color(255, 245, 166, 35);
-        else if (lastStep_.status == ScrollStitcher::StepStatus::TooFast && stitcher_.TooFastCount() >= 2)
+        else if (lastStep_.status == ScrollStitcher::StepStatus::TooFast && stitcher_.TooFastCount() >= 3)
             dotCol = Color(255, 245, 166, 35);
         else if (borderFlashActive_) dotCol = Color(255, 46, 204, 113);
         else if (autoScrolling_) dotCol = Color(255, 0, 212, 255);
@@ -1006,7 +1006,7 @@ void ScrollCaptureSession::PaintPanel(HWND hWnd, HDC hdc) {
         } else if (paused_) {
             hint = L"已暂停拼接，点击「继续」恢复";
             hintCol = Color(255, 245, 184, 72);
-        } else if (lastStep_.status == ScrollStitcher::StepStatus::TooFast && stitcher_.TooFastCount() >= 2) {
+        } else if (lastStep_.status == ScrollStitcher::StepStatus::TooFast && stitcher_.TooFastCount() >= 3) {
             hint = L"滚动过快未能对齐，请稍慢回拉一点";
             hintCol = Color(255, 245, 184, 72);
         } else if (autoScrolling_) {

@@ -463,6 +463,109 @@ void TestScrollStitcherStickyBarsAndGuards() {
     EXPECT_EQ(dibBuf[(static_cast<size_t>(expectedH - 1) * W + 50) * 4 + 3], 255);
 }
 
+void TestScrollStitcherSidebarAndClearTypeJitter() {
+    // 1. Fixed 260px left sidebar + sticky header (60px) + sticky footer (50px) + moving right scrollbar
+    constexpr int W = 900;
+    constexpr int SidebarW = 260;
+    constexpr int H = 560;
+    constexpr int HeaderH = 60;
+    constexpr int FooterH = 50;
+    constexpr int BodyViewH = H - HeaderH - FooterH;
+    constexpr int BodyDocH = 1400;
+
+    std::vector<uint8_t> body(static_cast<size_t>(W - SidebarW) * BodyDocH * 4, 30);
+    for (int y = 0; y < BodyDocH; ++y) {
+        uint32_t seed = static_cast<uint32_t>(y) * 2654435761u ^ 0xA511E9B3u;
+        int bw = W - SidebarW;
+        for (int x = 20; x < bw - 24; ++x) {
+            bool textBand = ((y % 22) >= 5 && (y % 22) < 16);
+            uint8_t* p = &body[(static_cast<size_t>(y) * bw + static_cast<size_t>(x)) * 4];
+            if (textBand && ((x + y * 3) % 7) < 4) {
+                uint32_t h = seed ^ (static_cast<uint32_t>(x) * 2246822519u);
+                p[0] = static_cast<uint8_t>(160 + (h & 0x5F));
+                p[1] = static_cast<uint8_t>(170 + ((h >> 8) & 0x55));
+                p[2] = static_cast<uint8_t>(180 + ((h >> 16) & 0x4A));
+            } else {
+                p[0] = 30; p[1] = 32; p[2] = 38;
+            }
+            p[3] = 255;
+        }
+    }
+
+    auto makeRealWorldFrame = [&](int scrollY, bool addHoverStrip, bool addClearTypeJitter) {
+        std::vector<uint8_t> fr(static_cast<size_t>(W) * H * 4, 24);
+        int bw = W - SidebarW;
+        // Fixed left sidebar with rich varied rows (must be ignored by active-bin masking!)
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < SidebarW; ++x) {
+                uint8_t* p = &fr[(static_cast<size_t>(y) * W + static_cast<size_t>(x)) * 4];
+                bool navItem = ((y % 38) < 18) && (x >= 18 && x < SidebarW - 24);
+                p[0] = navItem ? static_cast<uint8_t>(65 + (y % 60)) : 22;
+                p[1] = navItem ? static_cast<uint8_t>(70 + (x % 40)) : 24;
+                p[2] = navItem ? static_cast<uint8_t>(85 + ((x + y) % 50)) : 30;
+                p[3] = 255;
+            }
+        }
+        // Sticky header across right content pane
+        for (int y = 0; y < HeaderH; ++y) {
+            for (int x = SidebarW; x < W; ++x) {
+                uint8_t* p = &fr[(static_cast<size_t>(y) * W + static_cast<size_t>(x)) * 4];
+                p[0] = 44; p[1] = 46; p[2] = static_cast<uint8_t>(52 + (x % 20)); p[3] = 255;
+            }
+        }
+        // Scrolling content body
+        for (int y = 0; y < BodyViewH; ++y) {
+            const uint8_t* srcRow = &body[(static_cast<size_t>(scrollY + y) * bw) * 4];
+            uint8_t* dstRow = &fr[(static_cast<size_t>(HeaderH + y) * W + static_cast<size_t>(SidebarW)) * 4];
+            for (int x = 0; x < bw; ++x) {
+                for (int c = 0; c < 3; ++c) {
+                    int v = static_cast<int>(srcRow[x * 4 + c]);
+                    // Simulate ClearType fractional-DPI edge spikes (+/-35) on text strokes
+                    if (addClearTypeJitter && v > 100 && ((x + y) % 5 == 0)) {
+                        v += ((x * 7 + y * 11 + scrollY) & 1) ? 35 : -35;
+                    }
+                    // Localized 28px hover-highlight strip inside one frame
+                    if (addHoverStrip && y >= 180 && y < 208 && x >= 40 && x < bw - 120) {
+                        v = std::min(255, v + 32);
+                    }
+                    dstRow[x * 4 + c] = static_cast<uint8_t>(std::max(0, std::min(255, v)));
+                }
+                dstRow[x * 4 + 3] = 255;
+            }
+            // Moving scrollbar on rightmost 14px
+            for (int x = bw - 14; x < bw; ++x) {
+                bool thumb = (y >= (scrollY * BodyViewH) / BodyDocH && y < ((scrollY + BodyViewH) * BodyViewH) / BodyDocH);
+                dstRow[x * 4 + 0] = thumb ? 140 : 40;
+                dstRow[x * 4 + 1] = thumb ? 140 : 40;
+                dstRow[x * 4 + 2] = thumb ? 145 : 44;
+            }
+        }
+        // Sticky footer
+        for (int y = H - FooterH; y < H; ++y) {
+            for (int x = SidebarW; x < W; ++x) {
+                uint8_t* p = &fr[(static_cast<size_t>(y) * W + static_cast<size_t>(x)) * 4];
+                p[0] = 38; p[1] = 40; p[2] = static_cast<uint8_t>(48 + (x % 15)); p[3] = 255;
+            }
+        }
+        return fr;
+    };
+
+    ScrollStitcher st;
+    auto f0 = makeRealWorldFrame(0, false, false);
+    EXPECT_TRUE(st.Init(W, H, f0.data(), W * 4));
+
+    int scrolls[] = { 95, 210, 340, 480, 620, 770, 910, BodyDocH - BodyViewH };
+    for (size_t i = 0; i < sizeof(scrolls) / sizeof(scrolls[0]); ++i) {
+        bool hover = (i == 3);
+        auto fr = makeRealWorldFrame(scrolls[i], hover, true);
+        auto res = st.FeedFrame(fr.data(), W * 4);
+        EXPECT_TRUE(res.appended);
+        EXPECT_TRUE(res.status == ScrollStitcher::StepStatus::Stitched);
+    }
+    int expectedH = HeaderH + BodyDocH + FooterH;
+    EXPECT_TRUE(std::abs(st.TotalHeight() - expectedH) <= 2);
+}
+
 void TestToolbarLayoutGeometry() {
     RECT sel{ 100, 100, 900, 600 };
     RECT mon{ 0, 0, 1920, 1080 };
@@ -487,6 +590,7 @@ int main() {
     TestMosaicFilters();
     TestScrollStitcherSynthetic();
     TestScrollStitcherStickyBarsAndGuards();
+    TestScrollStitcherSidebarAndClearTypeJitter();
     TestToolbarLayoutGeometry();
 
     if (g_failed == 0) {
