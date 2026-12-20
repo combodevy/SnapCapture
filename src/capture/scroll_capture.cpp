@@ -5,8 +5,13 @@
 #include "core/dpi.h"
 #include "core/font_cache.h"
 
+#include <dwmapi.h>
 #include <gdiplus.h>
 #include <tlhelp32.h>
+
+#ifndef PW_RENDERFULLCONTENT
+#define PW_RENDERFULLCONTENT 0x00000002
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -217,6 +222,21 @@ void ScrollCaptureSession::ClampPreviewScroll(int pvW, int pvH) {
 
 // ---------- Buffers & Lifecycle ----------
 
+void ScrollCaptureSession::ReleasePatchBuffer() {
+    if (patchDC_) {
+        if (oldPatchBmp_) SelectObject(patchDC_, oldPatchBmp_);
+        DeleteDC(patchDC_);
+        patchDC_ = nullptr;
+        oldPatchBmp_ = nullptr;
+    }
+    if (patchBmp_) {
+        DeleteObject(patchBmp_);
+        patchBmp_ = nullptr;
+    }
+    patchW_ = 0;
+    patchH_ = 0;
+}
+
 void ScrollCaptureSession::ReleaseCaptureBuffer() {
     if (capDC_) {
         if (oldCapBmp_) SelectObject(capDC_, oldCapBmp_);
@@ -229,6 +249,117 @@ void ScrollCaptureSession::ReleaseCaptureBuffer() {
         capBmp_ = nullptr;
         capBgra_ = nullptr;
     }
+    ReleasePatchBuffer();
+}
+
+void ScrollCaptureSession::PatchPanelOverlapFromUnderlyingWindows(HDC dstDC, const RECT& interScreen) {
+    if (!dstDC) return;
+    struct EnumCtx {
+        DWORD selfPid;
+        RECT inter;
+        std::vector<HWND> hwnds;
+    } ctx{ GetCurrentProcessId(), interScreen, {} };
+
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<EnumCtx*>(lp);
+        if (c->hwnds.size() >= 8) return FALSE;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == c->selfPid) return TRUE;
+        if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+
+        DWORD cloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+            return TRUE;
+        }
+
+        RECT wr{};
+        if (!GetWindowRect(hwnd, &wr)) return TRUE;
+        int ww = wr.right - wr.left;
+        int wh = wr.bottom - wr.top;
+        if (ww <= 4 || wh <= 4 || ww > 8192 || wh > 8192) return TRUE;
+
+        RECT ov{};
+        if (!IntersectRect(&ov, &wr, &c->inter)) return TRUE;
+
+        c->hwnds.push_back(hwnd);
+
+        LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ((exStyle & WS_EX_LAYERED) == 0 &&
+            wr.left <= c->inter.left && wr.top <= c->inter.top &&
+            wr.right >= c->inter.right && wr.bottom >= c->inter.bottom) {
+            return FALSE; // Opaque window completely covers interScreen
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+
+    if (ctx.hwnds.empty()) return;
+
+    HDC hScr = GetDC(nullptr);
+    if (!hScr) return;
+
+    for (auto it = ctx.hwnds.rbegin(); it != ctx.hwnds.rend(); ++it) {
+        HWND hwnd = *it;
+        RECT wr{};
+        if (!GetWindowRect(hwnd, &wr)) continue;
+        int ww = wr.right - wr.left;
+        int wh = wr.bottom - wr.top;
+        if (ww <= 0 || wh <= 0 || ww > 8192 || wh > 8192) continue;
+
+        if (!patchDC_ || !patchBmp_ || patchW_ < ww || patchH_ < wh) {
+            ReleasePatchBuffer();
+            patchDC_ = CreateCompatibleDC(hScr);
+            uint8_t* dummy = nullptr;
+            patchBmp_ = CreateTopDownDib32(hScr, ww, wh, &dummy);
+            if (!patchDC_ || !patchBmp_) {
+                ReleasePatchBuffer();
+                break;
+            }
+            oldPatchBmp_ = SelectObject(patchDC_, patchBmp_);
+            patchW_ = ww;
+            patchH_ = wh;
+        }
+
+        if (PrintWindow(hwnd, patchDC_, PW_RENDERFULLCONTENT)) {
+            RECT clip{};
+            if (IntersectRect(&clip, &wr, &interScreen)) {
+                BitBlt(dstDC,
+                       clip.left - regionScreen_.left,
+                       clip.top - regionScreen_.top,
+                       clip.right - clip.left,
+                       clip.bottom - clip.top,
+                       patchDC_,
+                       clip.left - wr.left,
+                       clip.top - wr.top,
+                       SRCCOPY);
+            }
+        }
+    }
+
+    ReleaseDC(nullptr, hScr);
+}
+
+bool ScrollCaptureSession::CaptureCleanRegionFrame() {
+    if (!capDC_ || !capBgra_) return false;
+    int rw = regionScreen_.right - regionScreen_.left;
+    int rh = regionScreen_.bottom - regionScreen_.top;
+    if (rw <= 0 || rh <= 0) return false;
+
+    HDC hScr = GetDC(nullptr);
+    if (!hScr) return false;
+    BitBlt(capDC_, 0, 0, rw, rh, hScr, regionScreen_.left, regionScreen_.top, SRCCOPY);
+    ReleaseDC(nullptr, hScr);
+
+    if (hPanel_ && IsWindowVisible(hPanel_) && !panelExcludedFromCapture_) {
+        RECT panelRc{};
+        RECT inter{};
+        if (GetWindowRect(hPanel_, &panelRc) && IntersectRect(&inter, &panelRc, &regionScreen_)) {
+            PatchPanelOverlapFromUnderlyingWindows(capDC_, inter);
+        }
+    }
+
+    GdiFlush();
+    return true;
 }
 
 void ScrollCaptureSession::ReleasePanelBuffer() {
@@ -306,7 +437,7 @@ void ScrollCaptureSession::CreateFrameOverlay() {
         s_frameRegistered = true;
     }
 
-    int pad = DpiScale(4, dpi_);
+    int pad = DpiScale(6, dpi_);
     int pillH = DpiScale(26, dpi_);
     RECT mon = GetMonitorRectForScreenRect(regionScreen_);
 
@@ -397,17 +528,11 @@ void ScrollCaptureSession::UpdateFrameOverlayVisual() {
             stateLabel = L"自动滚动中";
         }
 
-        // Crisp outer glow + solid colored border around regionScreen_
-        // (flush monitor edges draw slightly inward so maximized/fullscreen borders stay 100% visible!)
-        RECT mon = GetMonitorRectForScreenRect(regionScreen_);
-        float x1 = static_cast<float>(bx) - stroke * 0.5f;
-        float y1 = static_cast<float>(by) - stroke * 0.5f;
-        float x2 = static_cast<float>(bx + bw) + stroke * 0.5f;
-        float y2 = static_cast<float>(by + bh) + stroke * 0.5f;
-        if (regionScreen_.left <= mon.left + 2)     x1 = static_cast<float>(bx) + stroke * 0.6f;
-        if (regionScreen_.top <= mon.top + 2)       y1 = static_cast<float>(by) + stroke * 0.6f;
-        if (regionScreen_.right >= mon.right - 2)   x2 = static_cast<float>(bx + bw) - stroke * 0.6f;
-        if (regionScreen_.bottom >= mon.bottom - 2) y2 = static_cast<float>(by + bh) - stroke * 0.6f;
+        // Crisp outer glow + solid colored border strictly OUTSIDE regionScreen_
+        float x1 = static_cast<float>(bx) - stroke * 0.5f - 1.0f;
+        float y1 = static_cast<float>(by) - stroke * 0.5f - 1.0f;
+        float x2 = static_cast<float>(bx + bw) + stroke * 0.5f + 1.0f;
+        float y2 = static_cast<float>(by + bh) + stroke * 0.5f + 1.0f;
 
         Pen glowPen(Color(75, frameCol.GetR(), frameCol.GetG(), frameCol.GetB()), stroke + 2.0f);
         g.DrawRectangle(&glowPen, x1, y1, std::max(4.0f, x2 - x1), std::max(4.0f, y2 - y1));
@@ -446,6 +571,21 @@ void ScrollCaptureSession::UpdateFrameOverlayVisual() {
             g.DrawString(pillText.c_str(), -1, f,
                          RectF(px + DpiScaleF(18.0f, dpi_), py, std::max(10.0f, pw - DpiScaleF(22.0f, dpi_)), ph),
                          &sf, &fg);
+        }
+    }
+
+    // Guarantee zero anti-aliased glow pixels EVER enter regionScreen_
+    {
+        int bx = std::max(0, static_cast<int>(regionScreen_.left - frameWindowRect_.left));
+        int by = std::max(0, static_cast<int>(regionScreen_.top - frameWindowRect_.top));
+        int bxEnd = std::min(fw, static_cast<int>(regionScreen_.right - frameWindowRect_.left));
+        int byEnd = std::min(fh, static_cast<int>(regionScreen_.bottom - frameWindowRect_.top));
+        if (bxEnd > bx && byEnd > by) {
+            size_t clearBytes = static_cast<size_t>(bxEnd - bx) * 4;
+            for (int y = by; y < byEnd; ++y) {
+                std::memset(bits + (static_cast<size_t>(y) * static_cast<size_t>(fw) + static_cast<size_t>(bx)) * 4,
+                            0, clearBytes);
+            }
         }
     }
 
@@ -606,10 +746,6 @@ void ScrollCaptureSession::UpdatePanelDisplayAffinity() {
         SetWindowCaptureExclusion(hPanel_, wantExclude);
         panelExcludedFromCapture_ = wantExclude;
     }
-    if (overlaps && remoteDisplayDetected_ && statusOverride_.empty()) {
-        statusOverride_ = L"远程桌面模式：可将面板拖至选区外侧避免遮挡";
-        statusOverrideExpireTick_ = GetTickCount() + 3200;
-    }
 }
 
 void ScrollCaptureSession::BringToFront() {
@@ -726,11 +862,7 @@ void ScrollCaptureSession::RestartCapture() {
 
     int rw = regionScreen_.right - regionScreen_.left;
     int rh = regionScreen_.bottom - regionScreen_.top;
-    HDC hScr = GetDC(nullptr);
-    if (hScr) {
-        BitBlt(capDC_, 0, 0, rw, rh, hScr, regionScreen_.left, regionScreen_.top, SRCCOPY);
-        GdiFlush();
-        ReleaseDC(nullptr, hScr);
+    if (CaptureCleanRegionFrame()) {
         stitcher_.Init(rw, rh, capBgra_, rw * 4);
     }
 
@@ -750,12 +882,7 @@ void ScrollCaptureSession::PollStep() {
     if (!active_ || closing_ || paused_ || !capDC_ || !capBgra_) return;
 
     int rw = regionScreen_.right - regionScreen_.left;
-    int rh = regionScreen_.bottom - regionScreen_.top;
-    HDC hScr = GetDC(nullptr);
-    if (!hScr) return;
-    BitBlt(capDC_, 0, 0, rw, rh, hScr, regionScreen_.left, regionScreen_.top, SRCCOPY);
-    GdiFlush();
-    ReleaseDC(nullptr, hScr);
+    if (!CaptureCleanRegionFrame()) return;
 
     ScrollStitcher::StepResult step = stitcher_.FeedFrame(capBgra_, rw * 4);
     lastStep_ = step;

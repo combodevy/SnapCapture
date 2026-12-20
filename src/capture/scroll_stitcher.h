@@ -121,6 +121,8 @@ private:
                               int refBotY, int refTopY,
                               int curTopY, int curBotY,
                               const uint8_t binMask[kRowBins], int activeBins) const;
+    int ComputeBottomSeamTrim(bool againstCanvas, int added, int baseTrim, int ignoreTop,
+                              const uint8_t activeMask[kRowBins], int activeBins) const;
 
     const uint8_t* CanvasRowPtr(int y) const;
     void TrimRows(int count);

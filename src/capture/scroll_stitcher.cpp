@@ -464,9 +464,9 @@ ScrollStitcher::AlignResult ScrollStitcher::FindBestShift(bool againstCanvas,
     int bestDownDy = -1;
 
     for (int candDy : candShifts) {
-        // Refine candDy in [-2, +2] keeping sign (downward stays >= 1, non-positive stays <= 0)
-        int lo = (candDy >= 1) ? std::max(1, candDy - 2) : std::max(-maxShiftUp, candDy - 2);
-        int hi = (candDy >= 1) ? std::min(maxShiftDown, candDy + 2) : std::min(0, candDy + 2);
+        // Refine candDy in [-5, +5] (matches <6 NMS radius) with step=1 keeping sign
+        int lo = (candDy >= 1) ? std::max(1, candDy - 5) : std::max(-maxShiftUp, candDy - 5);
+        int hi = (candDy >= 1) ? std::min(maxShiftDown, candDy + 5) : std::min(0, candDy + 5);
 
         int refinedDy = candDy;
         float refinedBinErr = 999.0f;
@@ -477,18 +477,13 @@ ScrollStitcher::AlignResult ScrollStitcher::FindBestShift(bool againstCanvas,
                                  : std::min(rBot - refTopY + 1, movableH);
             if (ovH < minOverlap) continue;
             float eSum = 0.0f;
-            int cnt = 0;
-            int step = (ovH > 120) ? 2 : 1;
-            for (int d = 0; d < ovH; d += step) {
+            for (int d = 0; d < ovH; ++d) {
                 eSum += RowBinError(getRefSig(rBot - d), curFrame_.sigs[static_cast<size_t>(cBot - d)], binMask, activeBins);
-                ++cnt;
             }
-            if (cnt > 0) {
-                float avg = eSum / static_cast<float>(cnt);
-                if (avg < refinedBinErr) {
-                    refinedBinErr = avg;
-                    refinedDy = dDy;
-                }
+            float avg = eSum / static_cast<float>(ovH);
+            if (avg < refinedBinErr) {
+                refinedBinErr = avg;
+                refinedDy = dDy;
             }
         }
 
@@ -558,6 +553,77 @@ ScrollStitcher::AlignResult ScrollStitcher::FindBestShift(bool againstCanvas,
         out.goodRowFrac = bestDownGoodFrac;
     }
     return out;
+}
+
+int ScrollStitcher::ComputeBottomSeamTrim(bool againstCanvas, int added, int baseTrim, int ignoreTop,
+                                          const uint8_t activeMask[kRowBins], int activeBins) const {
+    const int h = viewportH_;
+    const int maxTrim = std::min({ (h * 42) / 100, h - ignoreTop - added - 8, totalH_ - 16 });
+    if (maxTrim <= baseTrim || added <= 0) return baseTrim;
+
+    const int scanBotY = h - 1 - baseTrim;
+    const int scanTopY = std::max(ignoreTop + added + 8, h - 1 - maxTrim);
+    if (scanTopY > scanBotY) return baseTrim;
+
+    const size_t span = static_cast<size_t>(scanBotY - scanTopY + 1);
+    std::vector<uint8_t> flagged(span, 0);
+
+    for (int y = scanTopY; y <= scanBotY; ++y) {
+        int refY = againstCanvas ? (totalH_ - h + y) : y;
+        if (againstCanvas) {
+            if (refY < 0 || refY >= totalH_) continue;
+        } else {
+            if (refY < 0 || refY >= static_cast<int>(prevFrame_.sigs.size())) continue;
+        }
+        int movedY = y - added;
+        if (movedY < 0 || movedY >= h) continue;
+
+        const RowSig& refSig = againstCanvas
+            ? canvasSigs_[static_cast<size_t>(refY)]
+            : prevFrame_.sigs[static_cast<size_t>(refY)];
+        const RowSig& curStatic = curFrame_.sigs[static_cast<size_t>(y)];
+        const RowSig& curMoved = curFrame_.sigs[static_cast<size_t>(movedY)];
+
+        float errStatic = RowBinError(refSig, curStatic, activeMask, activeBins);
+        float errMoved = RowBinError(refSig, curMoved, activeMask, activeBins);
+
+        int staticOverlayBins = 0;
+        for (int k = 0; k < kRowBins; ++k) {
+            if (!activeMask[k]) continue;
+            int dStatic = std::abs(static_cast<int>(refSig.meanB[k]) - static_cast<int>(curStatic.meanB[k])) +
+                          std::abs(static_cast<int>(refSig.meanG[k]) - static_cast<int>(curStatic.meanG[k])) +
+                          std::abs(static_cast<int>(refSig.meanR[k]) - static_cast<int>(curStatic.meanR[k]));
+            int dMoved = std::abs(static_cast<int>(refSig.meanB[k]) - static_cast<int>(curMoved.meanB[k])) +
+                         std::abs(static_cast<int>(refSig.meanG[k]) - static_cast<int>(curMoved.meanG[k])) +
+                         std::abs(static_cast<int>(refSig.meanR[k]) - static_cast<int>(curMoved.meanR[k]));
+            if (dStatic <= 18 && dMoved >= 45) {
+                ++staticOverlayBins;
+            }
+        }
+
+        if ((errMoved > errStatic + 1.5f && errStatic <= 8.0f) || staticOverlayBins >= 1) {
+            flagged[static_cast<size_t>(y - scanTopY)] = 1;
+        }
+    }
+
+    // Find highest sustained cluster (>= 3 flagged rows within a 7-row window) to ignore single-row noise
+    int highestOverlayY = -1;
+    for (int y = scanTopY; y <= scanBotY; ++y) {
+        int cnt = 0;
+        int winEnd = std::min(scanBotY, y + 6);
+        for (int yy = y; yy <= winEnd; ++yy) {
+            if (flagged[static_cast<size_t>(yy - scanTopY)]) ++cnt;
+        }
+        if (cnt >= 3) {
+            highestOverlayY = y;
+            break;
+        }
+    }
+
+    if (highestOverlayY >= 0) {
+        return std::min(maxTrim, std::max(baseTrim, (h - 1 - highestOverlayY) + 12));
+    }
+    return baseTrim;
 }
 
 bool ScrollStitcher::Init(int width, int height, const uint8_t* firstFrameBgra, int stride) {
@@ -767,9 +833,10 @@ ScrollStitcher::StepResult ScrollStitcher::FeedFrame(const uint8_t* frameBgra, i
         if (e > kStickyRowErrTol) break;
         ++extBot;
     }
-    // Small safety pad (4..12px) absorbs sticky footer drop-shadow / bottom edge rendering jitter
+    // ShareX-grade minimum bottom margin so frosted/rounded bottom input bars never leak into alignment/stitching
     int padBot = std::min(12, std::max(4, h / 60));
-    int ignoreBottom = std::min((h * 45) / 100, extBot + padBot);
+    int baseBot = std::min(h / 4, std::max(40, h / 8));
+    int ignoreBottom = std::min((h * 45) / 100, std::max(baseBot, extBot + padBot));
     if (ignoreBottom >= totalH_ - 16) ignoreBottom = std::max(0, totalH_ - 16);
 
     int refBotY = totalH_ - 1 - ignoreBottom;
@@ -785,14 +852,15 @@ ScrollStitcher::StepResult ScrollStitcher::FeedFrame(const uint8_t* frameBgra, i
 
     if (prim.valid && prim.shiftDown >= 1) {
         int added = prim.shiftDown;
-        int srcY0 = h - ignoreBottom - added;
-        int appendCount = added + ignoreBottom;
+        int seamTrim = ComputeBottomSeamTrim(!usePrev, added, ignoreBottom, ignoreTop, activeMask, activeBins);
+        int srcY0 = h - seamTrim - added;
+        int appendCount = added + seamTrim;
         if (srcY0 >= 0 && srcY0 + appendCount <= h) {
             if (totalH_ + added > maxHeight_) {
                 int allowAdd = std::max(0, maxHeight_ - totalH_);
-                int allowAppend = allowAdd + ignoreBottom;
+                int allowAppend = allowAdd + seamTrim;
                 if (allowAdd > 0 && srcY0 + allowAppend <= h) {
-                    TrimRows(ignoreBottom);
+                    TrimRows(seamTrim);
                     if (AppendRowsFromFrame(curFrame_.pixels.data(), curFrame_.sigs, srcY0, allowAppend)) {
                         res.appended = true;
                         res.addedRows = allowAdd;
@@ -802,12 +870,12 @@ ScrollStitcher::StepResult ScrollStitcher::FeedFrame(const uint8_t* frameBgra, i
                 res.status = StepStatus::LimitReached;
                 res.reachedLimit = true;
             } else {
-                TrimRows(ignoreBottom);
+                TrimRows(seamTrim);
                 if (AppendRowsFromFrame(curFrame_.pixels.data(), curFrame_.sigs, srcY0, appendCount)) {
                     res.appended = true;
                     res.addedRows = added;
                     res.diagExtTop = ignoreTop;
-                    res.diagExtBottom = extBot;
+                    res.diagExtBottom = seamTrim;
                     res.diagRun = prim.overlapRows;
                     res.diagD = added;
                     res.diagPath = 1;
@@ -832,7 +900,7 @@ ScrollStitcher::StepResult ScrollStitcher::FeedFrame(const uint8_t* frameBgra, i
             if (e > kStickyRowErrTol) break;
             ++extC;
         }
-        int t = std::min((h * 45) / 100, extC + padBot);
+        int t = std::min((h * 45) / 100, std::max(baseBot, extC + padBot));
         if (t < totalH_ - 16) {
             AlignResult rel = FindBestShift(true, totalH_ - 1 - t, std::max(0, totalH_ - h + ignoreTop),
                                             ignoreTop, h - 1 - t, activeMask, activeBins);
@@ -840,14 +908,15 @@ ScrollStitcher::StepResult ScrollStitcher::FeedFrame(const uint8_t* frameBgra, i
             if (rel.isStationary) detectedStationary = true;
             if (rel.valid && rel.shiftDown >= 1) {
                 int added = rel.shiftDown;
-                int srcY0 = h - t - added;
-                int appendCount = added + t;
+                int seamTrim = ComputeBottomSeamTrim(true, added, t, ignoreTop, activeMask, activeBins);
+                int srcY0 = h - seamTrim - added;
+                int appendCount = added + seamTrim;
                 if (srcY0 >= 0 && srcY0 + appendCount <= h) {
                     if (totalH_ + added > maxHeight_) {
                         int allowAdd = std::max(0, maxHeight_ - totalH_);
-                        int allowAppend = allowAdd + t;
+                        int allowAppend = allowAdd + seamTrim;
                         if (allowAdd > 0 && srcY0 + allowAppend <= h) {
-                            TrimRows(t);
+                            TrimRows(seamTrim);
                             if (AppendRowsFromFrame(curFrame_.pixels.data(), curFrame_.sigs, srcY0, allowAppend)) {
                                 res.appended = true;
                                 res.addedRows = allowAdd;
@@ -857,12 +926,12 @@ ScrollStitcher::StepResult ScrollStitcher::FeedFrame(const uint8_t* frameBgra, i
                         res.status = StepStatus::LimitReached;
                         res.reachedLimit = true;
                     } else {
-                        TrimRows(t);
+                        TrimRows(seamTrim);
                         if (AppendRowsFromFrame(curFrame_.pixels.data(), curFrame_.sigs, srcY0, appendCount)) {
                             res.appended = true;
                             res.addedRows = added;
                             res.diagExtTop = ignoreTop;
-                            res.diagExtBottom = extC;
+                            res.diagExtBottom = seamTrim;
                             res.diagRun = rel.overlapRows;
                             res.diagD = added;
                             res.diagPath = 2;

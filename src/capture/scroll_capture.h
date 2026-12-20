@@ -82,7 +82,10 @@ private:
 
     void PaintPanel(HWND hWnd, HDC hdc);
     void ReleaseCaptureBuffer();
+    void ReleasePatchBuffer();
     void ReleasePanelBuffer();
+    bool CaptureCleanRegionFrame();
+    void PatchPanelOverlapFromUnderlyingWindows(HDC dstDC, const RECT& interScreen);
 
     RECT HeaderRect() const;
     RECT PreviewAreaRect() const;
@@ -139,6 +142,13 @@ private:
     HBITMAP capBmp_ = nullptr;
     HGDIOBJ oldCapBmp_ = nullptr;
     uint8_t* capBgra_ = nullptr;
+
+    // Persistent scratch DIB for PrintWindow overlap patching when WDA_EXCLUDEFROMCAPTURE is disabled
+    HDC patchDC_ = nullptr;
+    HBITMAP patchBmp_ = nullptr;
+    HGDIOBJ oldPatchBmp_ = nullptr;
+    int patchW_ = 0;
+    int patchH_ = 0;
 
     // Panel double buffer
     HDC memDC_ = nullptr;

@@ -566,6 +566,123 @@ void TestScrollStitcherSidebarAndClearTypeJitter() {
     EXPECT_TRUE(std::abs(st.TotalHeight() - expectedH) <= 2);
 }
 
+void TestScrollStitcherFloatingChatOverlay() {
+    // Reproduces Antigravity/Electron chat layout:
+    // Fixed left sidebar (240px) + fixed right pane (300px) + scrolling middle chat column
+    // + frosted semi-transparent bottom input box (y=760..885) + floating circular ↓ button (x=580..620, y=708..744)
+    constexpr int W = 1280;
+    constexpr int H = 900;
+    constexpr int LeftW = 240;
+    constexpr int RightW = 300;
+    constexpr int MidW = W - LeftW - RightW;
+    constexpr int BodyDocH = 1800;
+
+    std::vector<uint8_t> doc(static_cast<size_t>(MidW) * BodyDocH * 4, 22);
+    for (int y = 0; y < BodyDocH; ++y) {
+        int lineIdx = y / 28;
+        bool textBand = ((y % 28) >= 7 && (y % 28) < 19);
+        uint32_t seed = static_cast<uint32_t>(lineIdx + 1) * 2654435761u ^ 0x9E3779B9u;
+        for (int x = 0; x < MidW; ++x) {
+            uint8_t* p = &doc[(static_cast<size_t>(y) * MidW + static_cast<size_t>(x)) * 4];
+            if (textBand && x >= 24 && x < MidW - 32 && ((x + lineIdx * 13) % 9) < 5) {
+                uint32_t h = seed ^ (static_cast<uint32_t>(x) * 2246822519u);
+                p[0] = static_cast<uint8_t>(110 + (h & 0x7F));
+                p[1] = static_cast<uint8_t>(115 + ((h >> 8) & 0x6F));
+                p[2] = static_cast<uint8_t>(125 + ((h >> 16) & 0x5F));
+            } else {
+                p[0] = 20; p[1] = 21; p[2] = 25;
+            }
+            p[3] = 255;
+        }
+    }
+
+    auto makeChatFrame = [&](int scrollY) {
+        std::vector<uint8_t> fr(static_cast<size_t>(W) * H * 4, 18);
+        for (int y = 0; y < H; ++y) {
+            // Fixed left sidebar
+            for (int x = 0; x < LeftW; ++x) {
+                uint8_t* p = &fr[(static_cast<size_t>(y) * W + static_cast<size_t>(x)) * 4];
+                bool nav = ((y % 40) < 16) && x >= 16 && x < LeftW - 24;
+                p[0] = nav ? 78 : 16; p[1] = nav ? 80 : 17; p[2] = nav ? 88 : 20; p[3] = 255;
+            }
+            // Scrolling middle column
+            for (int x = 0; x < MidW; ++x) {
+                const uint8_t* src = &doc[(static_cast<size_t>(scrollY + y) * MidW + static_cast<size_t>(x)) * 4];
+                uint8_t* dst = &fr[(static_cast<size_t>(y) * W + static_cast<size_t>(LeftW + x)) * 4];
+                dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = 255;
+            }
+            // Fixed right pane
+            for (int x = W - RightW; x < W; ++x) {
+                uint8_t* p = &fr[(static_cast<size_t>(y) * W + static_cast<size_t>(x)) * 4];
+                p[0] = 22; p[1] = 22; p[2] = 26; p[3] = 255;
+            }
+        }
+        // Floating circular ↓ button (x=580..620, y=708..744) separated by 16px transparent gap above input box
+        for (int y = 708; y <= 744; ++y) {
+            for (int x = 580; x <= 620; ++x) {
+                int dx = x - 600, dy = y - 726;
+                if (dx * dx + dy * dy <= 18 * 18) {
+                    uint8_t* p = &fr[(static_cast<size_t>(y) * W + static_cast<size_t>(x)) * 4];
+                    bool ring = (dx * dx + dy * dy >= 16 * 16);
+                    bool arrow = (std::abs(dx) <= 1 && dy >= -7 && dy <= 7) || (dy >= 2 && dy <= 7 && std::abs(dx) <= 8 - dy);
+                    p[0] = (ring || arrow) ? 235 : 58;
+                    p[1] = (ring || arrow) ? 238 : 62;
+                    p[2] = (ring || arrow) ? 245 : 70;
+                    p[3] = 255;
+                }
+            }
+        }
+        // Frosted semi-transparent bottom input box (y=760..885, 80% opacity over scrolling chat)
+        for (int y = 760; y <= 885; ++y) {
+            for (int x = LeftW + 32; x < W - RightW - 32; ++x) {
+                uint8_t* p = &fr[(static_cast<size_t>(y) * W + static_cast<size_t>(x)) * 4];
+                bool border = (y <= 761 || y >= 884 || x <= LeftW + 33 || x >= W - RightW - 33);
+                if (border) {
+                    p[0] = 110; p[1] = 116; p[2] = 128;
+                } else {
+                    p[0] = static_cast<uint8_t>((p[0] * 2 + 44 * 8) / 10);
+                    p[1] = static_cast<uint8_t>((p[1] * 2 + 46 * 8) / 10);
+                    p[2] = static_cast<uint8_t>((p[2] * 2 + 54 * 8) / 10);
+                }
+                p[3] = 255;
+            }
+        }
+        return fr;
+    };
+
+    ScrollStitcher st;
+    auto f0 = makeChatFrame(0);
+    EXPECT_TRUE(st.Init(W, H, f0.data(), W * 4));
+
+    int scrolls[] = { 140, 290, 460, 620, 770, 900 };
+    for (int sy : scrolls) {
+        auto fr = makeChatFrame(sy);
+        auto res = st.FeedFrame(fr.data(), W * 4);
+        EXPECT_TRUE(res.appended);
+        EXPECT_TRUE(res.status == ScrollStitcher::StepStatus::Stitched);
+    }
+    EXPECT_TRUE(std::abs(st.TotalHeight() - BodyDocH) <= 2);
+
+    std::vector<uint8_t> out;
+    int outW = 0, outH = 0;
+    EXPECT_TRUE(st.ConsumeIntoBuffer(out, outW, outH));
+    EXPECT_EQ(outW, W);
+
+    // Verify middle column (x=580..620) between y=200 and outH-220 has ZERO baked ↓ button or frosted input box
+    int badPixels = 0;
+    for (int y = 200; y < outH - 220; ++y) {
+        for (int x = 580; x <= 620; ++x) {
+            const uint8_t* got = &out[(static_cast<size_t>(y) * W + static_cast<size_t>(x)) * 4];
+            const uint8_t* ref = &doc[(static_cast<size_t>(y) * MidW + static_cast<size_t>(x - LeftW)) * 4];
+            int d = std::abs(static_cast<int>(got[0]) - static_cast<int>(ref[0])) +
+                    std::abs(static_cast<int>(got[1]) - static_cast<int>(ref[1])) +
+                    std::abs(static_cast<int>(got[2]) - static_cast<int>(ref[2]));
+            if (d > 6) ++badPixels;
+        }
+    }
+    EXPECT_EQ(badPixels, 0);
+}
+
 void TestToolbarLayoutGeometry() {
     RECT sel{ 100, 100, 900, 600 };
     RECT mon{ 0, 0, 1920, 1080 };
@@ -591,6 +708,7 @@ int main() {
     TestScrollStitcherSynthetic();
     TestScrollStitcherStickyBarsAndGuards();
     TestScrollStitcherSidebarAndClearTypeJitter();
+    TestScrollStitcherFloatingChatOverlay();
     TestToolbarLayoutGeometry();
 
     if (g_failed == 0) {
