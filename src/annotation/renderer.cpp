@@ -361,7 +361,46 @@ void DrawShapeSelectionOverlay(Graphics& g, const DrawingShape& shp, UINT dpi) {
         return;
     }
 
-    // Generic selection frame for non-text shapes
+    // Specialized endpoint handles for Arrow
+    if (shp.type == ShapeType::Arrow) {
+        REAL r = 5.0f * dpiFactor;
+        Pen linePen(Color(150, 0, 174, 255), 1.2f * dpiFactor);
+        linePen.SetDashStyle(DashStyleDash);
+        g.DrawLine(&linePen, static_cast<REAL>(shp.start.x), static_cast<REAL>(shp.start.y),
+                   static_cast<REAL>(shp.end.x), static_cast<REAL>(shp.end.y));
+        SolidBrush hFill(Color(255, 255, 255, 255));
+        Pen hRim(Color(255, 0, 174, 255), 2.0f * dpiFactor);
+        POINT ep[2] = { shp.start, shp.end };
+        for (int i = 0; i < 2; ++i) {
+            g.FillEllipse(&hFill, ep[i].x - r, ep[i].y - r, r * 2.0f, r * 2.0f);
+            g.DrawEllipse(&hRim, ep[i].x - r, ep[i].y - r, r * 2.0f, r * 2.0f);
+        }
+        return;
+    }
+
+    // Resizable 4-corner handles for Rectangle / Circle / MosaicRect
+    if (shp.type == ShapeType::Rectangle || shp.type == ShapeType::Circle || shp.type == ShapeType::MosaicRect) {
+        REAL x1 = static_cast<REAL>(std::min(shp.start.x, shp.end.x));
+        REAL y1 = static_cast<REAL>(std::min(shp.start.y, shp.end.y));
+        REAL x2 = static_cast<REAL>(std::max(shp.start.x, shp.end.x));
+        REAL y2 = static_cast<REAL>(std::max(shp.start.y, shp.end.y));
+        Pen borderPen(Color(220, 0, 174, 255), 1.2f * dpiFactor);
+        borderPen.SetDashStyle(DashStyleDash);
+        g.DrawRectangle(&borderPen, x1, y1, std::max(4.0f, x2 - x1), std::max(4.0f, y2 - y1));
+
+        REAL hs = 7.0f * dpiFactor;
+        REAL half = hs * 0.5f;
+        SolidBrush fill(Color(255, 255, 255, 255));
+        Pen rim(Color(255, 0, 174, 255), 1.6f * dpiFactor);
+        PointF pts[4] = { PointF(x1, y1), PointF(x2, y1), PointF(x2, y2), PointF(x1, y2) };
+        for (int i = 0; i < 4; ++i) {
+            g.FillRectangle(&fill, pts[i].X - half, pts[i].Y - half, hs, hs);
+            g.DrawRectangle(&rim, pts[i].X - half, pts[i].Y - half, hs, hs);
+        }
+        return;
+    }
+
+    // Generic selection frame for freehand / step shapes
     RECT b = GetShapeBounds(shp);
     int shrink = 3;
     REAL x = static_cast<REAL>(b.left + shrink);
@@ -373,7 +412,6 @@ void DrawShapeSelectionOverlay(Graphics& g, const DrawingShape& shp, UINT dpi) {
     borderPen.SetDashStyle(DashStyleDash);
     g.DrawRectangle(&borderPen, x, y, w, h);
 
-    // Subtle corner markers
     REAL ms = 5.0f * dpiFactor;
     REAL mh = ms * 0.5f;
     SolidBrush cornerBrush(Color(255, 0, 174, 255));

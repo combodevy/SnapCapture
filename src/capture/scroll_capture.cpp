@@ -477,6 +477,23 @@ LRESULT ScrollCaptureSession::HandleMessage(HWND hWnd, UINT msg, WPARAM wParam, 
         }
         case WM_ERASEBKGND:
             return 1;
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT) {
+                POINT scr{};
+                GetCursorPos(&scr);
+                ScreenToClient(hWnd, &scr);
+                RECT rDone = DoneButtonRect();
+                RECT rCancel = CancelButtonRect();
+                if (PtInRect(&rDone, scr) || PtInRect(&rCancel, scr)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                } else if (scr.y < DpiScale(52, dpi_)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                } else {
+                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                }
+                return TRUE;
+            }
+            return DefWindowProcW(hWnd, msg, wParam, lParam);
         case WM_TIMER:
             if (wParam == kTimerPoll && active_) {
                 PollStep();
@@ -497,7 +514,6 @@ LRESULT ScrollCaptureSession::HandleMessage(HWND hWnd, UINT msg, WPARAM wParam, 
             }
             TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hWnd, 0 };
             TrackMouseEvent(&tme);
-            SetCursor(LoadCursorW(nullptr, nextHover ? IDC_HAND : IDC_ARROW));
             return 0;
         }
         case WM_MOUSELEAVE:

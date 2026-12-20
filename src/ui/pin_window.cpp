@@ -235,6 +235,17 @@ LRESULT CALLBACK PinWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         case WM_ERASEBKGND:
             return 1;
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT) {
+                SetCursor(LoadCursorW(nullptr, pin->dragging ? IDC_SIZEALL : IDC_ARROW));
+                return TRUE;
+            }
+            return DefWindowProcW(hWnd, msg, wParam, lParam);
+        case WM_CAPTURECHANGED:
+            if (reinterpret_cast<HWND>(lParam) != hWnd) {
+                pin->dragging = false;
+            }
+            return 0;
         case WM_MOUSEMOVE: {
             if (!pin->hovered) {
                 pin->hovered = true;
@@ -264,12 +275,14 @@ LRESULT CALLBACK PinWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             GetWindowRect(hWnd, &rc);
             pin->winStartPos = POINT{ rc.left, rc.top };
             SetCapture(hWnd);
+            SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
             return 0;
         }
         case WM_LBUTTONUP:
             if (pin->dragging) {
                 pin->dragging = false;
                 ReleaseCapture();
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
             }
             return 0;
         case WM_LBUTTONDBLCLK:
@@ -363,7 +376,7 @@ bool CreatePinWindow(HBITMAP hBmp, POINT screenTopLeft, bool takeOwnership) {
         wc.style = CS_DBLCLKS;
         wc.lpfnWndProc = PinWndProc;
         wc.hInstance = g_app.hInstance;
-        wc.hCursor = LoadCursorW(nullptr, IDC_SIZEALL);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.lpszClassName = kPinWindowClass;
         RegisterClassExW(&wc);
         s_registered = true;

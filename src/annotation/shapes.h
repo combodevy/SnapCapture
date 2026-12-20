@@ -93,9 +93,18 @@ TextHandlesGeometry ComputeTextHandles(const DrawingShape& shp, UINT dpi);
 // Hit test any annotation shape in overlay coordinates
 bool HitTestShape(const DrawingShape& shp, POINT pt);
 
-// Hit test a text shape's rotate handle (-1=none, 0=rotate) or resize corner (-1=none, 0=TL, 1=TR, 2=BL)
+// Hit test a text shape's rotate handle or resize corner (-1=none, 0=TL, 1=TR, 2=BL)
 bool HitTestTextRotateHandle(const DrawingShape& shp, POINT pt, UINT dpi);
 int HitTestTextResizeHandle(const DrawingShape& shp, POINT pt, UINT dpi);
+
+// Hit test non-text shape edit handles:
+// - Arrow: 0 = start point, 1 = end point
+// - Rectangle / Circle / MosaicRect: 0 = TL, 1 = TR, 2 = BR, 3 = BL
+// Returns -1 if none hit.
+int HitTestGenericShapeHandle(const DrawingShape& shp, POINT pt, UINT dpi);
+
+// Compute rotation-aware resize cursor ID (IDC_SIZENS / IDC_SIZEWE / IDC_SIZENWSE / IDC_SIZENESW)
+LPCWSTR GetRotatedResizeCursor(float angleDeg, int cornerIndex);
 
 // Translate any shape by (dx, dy)
 void TranslateShape(DrawingShape& shp, int dx, int dy);

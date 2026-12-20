@@ -60,6 +60,9 @@ HWND g_hWndSettings = nullptr;
 LRESULT CALLBACK FlatButtonSubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto oldProc = reinterpret_cast<WNDPROC>(GetPropW(hWnd, L"OLDPROC"));
     switch (msg) {
+        case WM_SETCURSOR:
+            SetCursor(LoadCursorW(nullptr, IsWindowEnabled(hWnd) ? IDC_HAND : IDC_ARROW));
+            return TRUE;
         case WM_MOUSEMOVE:
             if (!GetPropW(hWnd, L"HOVERED")) {
                 SetPropW(hWnd, L"HOVERED", reinterpret_cast<HANDLE>(1));

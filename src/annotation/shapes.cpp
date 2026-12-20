@@ -131,8 +131,8 @@ RECT GetShapeBounds(const DrawingShape& shp) {
                 y1 = std::min(y1, static_cast<int>(pts[i].y));
                 y2 = std::max(y2, static_cast<int>(pts[i].y));
             }
-            // Extra allowance for rotate handle when selected
-            return RECT{ x1 - 48, y1 - 48, x2 + 48, y2 + 48 };
+            // Extra allowance for rotated handles at high DPI
+            return RECT{ x1 - 96, y1 - 96, x2 + 96, y2 + 96 };
         }
     }
     return RECT{ 0, 0, 0, 0 };
@@ -169,13 +169,48 @@ bool HitTestTextRotateHandle(const DrawingShape& shp, POINT pt, UINT dpi) {
 int HitTestTextResizeHandle(const DrawingShape& shp, POINT pt, UINT dpi) {
     if (shp.type != ShapeType::Text || shp.origW <= 0.0f) return -1;
     auto g = ComputeTextHandles(shp, dpi);
-    float hitR = DpiScaleF(16.0f, dpi);
+    float hitR = DpiScaleF(14.0f, dpi);
     for (int k = 0; k < 3; ++k) {
         float dist = std::hypot(static_cast<float>(pt.x - g.corners[k].x),
                                 static_cast<float>(pt.y - g.corners[k].y));
         if (dist <= hitR) return k;
     }
     return -1;
+}
+
+int HitTestGenericShapeHandle(const DrawingShape& shp, POINT pt, UINT dpi) {
+    float hitR = DpiScaleF(10.0f, dpi);
+    if (shp.type == ShapeType::Arrow) {
+        if (std::hypot(static_cast<float>(pt.x - shp.start.x), static_cast<float>(pt.y - shp.start.y)) <= hitR) return 0;
+        if (std::hypot(static_cast<float>(pt.x - shp.end.x),   static_cast<float>(pt.y - shp.end.y))   <= hitR) return 1;
+        return -1;
+    }
+    if (shp.type == ShapeType::Rectangle || shp.type == ShapeType::Circle || shp.type == ShapeType::MosaicRect) {
+        LONG x1 = std::min(shp.start.x, shp.end.x);
+        LONG y1 = std::min(shp.start.y, shp.end.y);
+        LONG x2 = std::max(shp.start.x, shp.end.x);
+        LONG y2 = std::max(shp.start.y, shp.end.y);
+        POINT corners[4] = { { x1, y1 }, { x2, y1 }, { x2, y2 }, { x1, y2 } };
+        for (int k = 0; k < 4; ++k) {
+            if (std::hypot(static_cast<float>(pt.x - corners[k].x),
+                           static_cast<float>(pt.y - corners[k].y)) <= hitR) {
+                return k;
+            }
+        }
+    }
+    return -1;
+}
+
+LPCWSTR GetRotatedResizeCursor(float angleDeg, int cornerIndex) {
+    // Base diagonal direction for corner: 0=TL (-135deg), 1=TR (-45deg), 2=BL (135deg -> same axis as TR)
+    float baseAngle = (cornerIndex == 0) ? 45.0f : 135.0f;
+    float a = std::fmod(baseAngle + angleDeg, 180.0f);
+    if (a < 0.0f) a += 180.0f;
+    // Map [0, 180) into 4 sectors of 45 degrees centered on 0 (WE), 45 (NWSE), 90 (NS), 135 (NESW)
+    if (a < 22.5f || a >= 157.5f) return IDC_SIZEWE;
+    if (a < 67.5f)                return IDC_SIZENWSE;
+    if (a < 112.5f)               return IDC_SIZENS;
+    return IDC_SIZENESW;
 }
 
 bool HitTestShape(const DrawingShape& shp, POINT pt) {

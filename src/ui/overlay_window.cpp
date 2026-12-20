@@ -35,10 +35,17 @@ constexpr UINT_PTR kTimerToolbarAnim = 2;
 constexpr UINT_PTR kTimerColorFeedback = 3;
 constexpr DWORD kToolbarAnimMs = 150;
 constexpr int kMinSelectionSize = 5;
+constexpr float kPi = 3.14159265358979323846f;
 
 enum class ResizeHandle {
     None = 0,
     TL, T, TR, R, BR, B, BL, L, Move
+};
+
+enum class EditTextHitZone {
+    None = 0,
+    Interior, // I-beam: click to place caret / drag to select text
+    Border    // SizeAll: drag dashed frame rim to reposition text box
 };
 
 bool PromptForColor(HWND hWnd, uint32_t& inOutArgb) {
@@ -104,7 +111,6 @@ std::wstring ReadClipboardText(HWND owner) {
         }
     }
     CloseClipboard();
-    // Normalize CRLF -> LF and strip control chars except newline
     std::wstring clean;
     clean.reserve(res.size());
     for (wchar_t c : res) {
@@ -112,6 +118,39 @@ std::wstring ReadClipboardText(HWND owner) {
         if (c == L'\n' || c >= 32) clean.push_back(c);
     }
     return clean;
+}
+
+// Measure advance width of a single line substring including trailing spaces accurately.
+float MeasureLinePrefixWidth(Gdiplus::Graphics& g, Gdiplus::Font* font, const std::wstring& line, size_t count) {
+    if (count == 0 || line.empty()) return 0.0f;
+    size_t n = std::min(count, line.size());
+    std::wstring sub = line.substr(0, n);
+    // Use sentinel '|' to avoid GDI+ collapsing trailing spaces while keeping consistent font shaping
+    std::wstring probe = sub + L"|";
+    Gdiplus::StringFormat sf(Gdiplus::StringFormat::GenericTypographic());
+    sf.SetFormatFlags(sf.GetFormatFlags() | Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+    Gdiplus::RectF bAll, bPipe;
+    g.MeasureString(probe.c_str(), -1, font, Gdiplus::PointF(0, 0), &sf, &bAll);
+    g.MeasureString(L"|", -1, font, Gdiplus::PointF(0, 0), &sf, &bPipe);
+    return std::max(0.0f, bAll.Width - bPipe.Width);
+}
+
+struct TextLineSpan {
+    size_t startIdx = 0; // start offset in full text
+    size_t length = 0;   // characters before '\n'
+};
+
+std::vector<TextLineSpan> SplitTextLines(const std::wstring& text) {
+    std::vector<TextLineSpan> lines;
+    size_t start = 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == L'\n') {
+            lines.push_back(TextLineSpan{ start, i - start });
+            start = i + 1;
+        }
+    }
+    lines.push_back(TextLineSpan{ start, text.size() - start });
+    return lines;
 }
 
 class OverlaySession {
@@ -136,9 +175,11 @@ public:
     RECT detectedWindowRect{ 0, 0, 0, 0 };
     bool hasDetectedWindow = false;
 
-    // Cursor & loupe state
+    // Cursor & loupe state (with localized dirty-rect tracking)
     POINT lastMousePt{ -10000, -10000 };
     bool hasMousePos = false;
+    bool hasLastLoupeRect = false;
+    RECT lastLoupeRect{ 0, 0, 0, 0 };
     std::wstring copiedHexFeedback;
     DWORD copiedHexExpireTick = 0;
 
@@ -157,28 +198,42 @@ public:
     std::vector<DrawingShape> preTransformSnapshot;
     bool shapeMovedDuringDrag = false;
 
+    // Generic shape handle resize (Arrow endpoints 0/1; Rect/Circle/MosaicRect corners 0..3)
+    bool isResizingGenericShape = false;
+    int resizingGenericHandle = -1;
+    RECT genericOrigRect{ 0, 0, 0, 0 };
+
     // Text rotate / resize state
     bool isRotatingText = false;
     float initialMouseAngle = 0.0f;
     float initialTextAngle = 0.0f;
     bool isResizingText = false;
+    int resizingTextCorner = 0;
     float fixedOppositeX = 0.0f;
     float fixedOppositeY = 0.0f;
     float initialScreenDirX = 0.0f;
     float initialScreenDirY = 0.0f;
     float diagonalLocalLength = 0.0f;
 
-    // Active inline text editing state
+    // Active inline text editing state (anchored strictly at visual top-left so edits never jump!)
     bool isEditingText = false;
-    int editingOrigIndex = -1; // >=0 when editing an existing shape (Esc restores cleanly!)
+    int editingOrigIndex = -1; // >=0 when re-editing existing shape (kept untouched until commit!)
+    AnnotationMode modeBeforeReedit = AnnotationMode::None;
+    bool restoreModeAfterEdit = false;
+
     std::wstring editingText;
-    bool editingSelectAll = false;
     int editingCaretIndex = 0;
-    POINT editTextPos{ 0, 0 };
+    int editingSelAnchor = 0; // range selection [min(anchor, caret), max(anchor, caret)]
+    bool isSelectingEditText = false;
+
+    float editAnchorX = 0.0f;
+    float editAnchorY = 0.0f;
     float editAngle = 0.0f;
     float editScale = 1.0f;
     bool isDraggingEditingText = false;
-    POINT editingDragOffset{ 0, 0 };
+    float editingDragOffsetX = 0.0f;
+    float editingDragOffsetY = 0.0f;
+    DWORD caretBlinkStartTick = 0;
     RECT lastEditInvalidRect{ 0, 0, 0, 0 };
 
     // IME inline composition state
@@ -188,7 +243,7 @@ public:
     float editCaretScreenX = 0.0f;
     float editCaretScreenY = 0.0f;
 
-    // Tool defaults
+    // Tool defaults (isolated from shapes[] during text editing so Esc restores 100% cleanly)
     uint32_t currentColor = 0xFFE74C3Cu;
     int currentThickness = 4;
     int currentHighlighterThickness = 22;
@@ -214,6 +269,8 @@ public:
 
     // Toolbar UI state
     int hoveredButtonIndex = -1;
+    RECT hoveredSubControlRect{ 0, 0, 0, 0 };
+    bool hasHoveredSubControl = false;
     DWORD toolbarAnimStart = 0;
 
     // Long capture preview state
@@ -226,7 +283,7 @@ public:
     // Frame paint clip
     RECT paintRect{ 0, 0, 0, 0 };
 
-    // ---------- Helpers ----------
+    // ---------- Geometry & State Helpers ----------
 
     UINT ActiveUiDpi() const {
         POINT pt = selectionDone
@@ -252,6 +309,7 @@ public:
     }
 
     const DrawingShape* SelectedShape() const {
+        if (isEditingText) return nullptr; // Strictly isolate shapes[] while editing text
         if (selectedIndex >= 0 && selectedIndex < static_cast<int>(shapes.size())) {
             return &shapes[static_cast<size_t>(selectedIndex)];
         }
@@ -259,6 +317,7 @@ public:
     }
 
     DrawingShape* SelectedShape() {
+        if (isEditingText) return nullptr;
         if (selectedIndex >= 0 && selectedIndex < static_cast<int>(shapes.size())) {
             return &shapes[static_cast<size_t>(selectedIndex)];
         }
@@ -285,6 +344,25 @@ public:
         return RECT{ pt.x - r, pt.y - r, pt.x + r, pt.y + r };
     }
 
+    RECT ComputeLoupeRect(POINT pt) const {
+        UINT dpi = GetDpiForScreenPoint(POINT{ pt.x + screen.ScreenX(), pt.y + screen.ScreenY() });
+        RECT mon = ActiveMonitorBoundsOverlay();
+        auto S = [&](int px) { return DpiScale(px, dpi); };
+        int cellPx = std::max(6, S(9));
+        int magW = 15 * cellPx;
+        int magH = 11 * cellPx;
+        int cardW = magW + S(4);
+        int cardH = magH + S(62) + S(4);
+        int offset = S(20);
+        int lx = pt.x + offset;
+        int ly = pt.y + offset;
+        if (lx + cardW > mon.right - S(6))  lx = pt.x - cardW - offset;
+        if (ly + cardH > mon.bottom - S(6)) ly = pt.y - cardH - offset;
+        if (lx < mon.left + S(4)) lx = mon.left + S(4);
+        if (ly < mon.top + S(4))  ly = mon.top + S(4);
+        return RECT{ lx - 4, ly - 4, lx + cardW + 8, ly + cardH + 8 };
+    }
+
     void StartToolbarSlideIn() {
         toolbarAnimStart = GetTickCount();
         if (hWnd) SetTimer(hWnd, kTimerToolbarAnim, 16, nullptr);
@@ -295,51 +373,258 @@ public:
         if (hWnd) KillTimer(hWnd, kTimerToolbarAnim);
     }
 
+    void ResetCaretBlink() {
+        caretBlinkStartTick = GetTickCount();
+        if (hWnd && isEditingText) {
+            SetTimer(hWnd, kTimerCaret, 500, nullptr);
+        }
+    }
+
+    bool HasTextSelection() const {
+        return editingSelAnchor != editingCaretIndex;
+    }
+
+    void GetTextSelectionRange(int& outStart, int& outEnd) const {
+        int len = static_cast<int>(editingText.size());
+        int a = std::max(0, std::min(len, editingSelAnchor));
+        int b = std::max(0, std::min(len, editingCaretIndex));
+        outStart = std::min(a, b);
+        outEnd = std::max(a, b);
+    }
+
+    void ReplaceSelectedText(const std::wstring& insertStr) {
+        int s = 0, e = 0;
+        GetTextSelectionRange(s, e);
+        if (e > s) {
+            editingText.erase(static_cast<size_t>(s), static_cast<size_t>(e - s));
+        }
+        if (!insertStr.empty()) {
+            editingText.insert(static_cast<size_t>(s), insertStr);
+        }
+        editingCaretIndex = s + static_cast<int>(insertStr.size());
+        editingSelAnchor = editingCaretIndex;
+        ResetCaretBlink();
+    }
+
     void ResetEditingTextState() {
+        bool shouldRestore = restoreModeAfterEdit;
+        AnnotationMode prevMode = modeBeforeReedit;
         isEditingText = false;
         editingOrigIndex = -1;
+        restoreModeAfterEdit = false;
         editingText.clear();
-        editingSelectAll = false;
         editingCaretIndex = 0;
+        editingSelAnchor = 0;
+        isSelectingEditText = false;
         isDraggingEditingText = false;
         imeComposing = false;
         imeComposition.clear();
         imeCaretInComp = 0;
         if (hWnd) KillTimer(hWnd, kTimerCaret);
+        if (shouldRestore) {
+            annotationMode = prevMode;
+        }
     }
 
     void BeginEditingNewText(POINT pt) {
         isEditingText = true;
         editingOrigIndex = -1;
+        restoreModeAfterEdit = false;
         editingText.clear();
-        editingSelectAll = false;
         editingCaretIndex = 0;
-        editTextPos = pt;
+        editingSelAnchor = 0;
+        isSelectingEditText = false;
+        isDraggingEditingText = false;
+        editAnchorX = static_cast<float>(pt.x);
+        editAnchorY = static_cast<float>(pt.y);
         editAngle = 0.0f;
         editScale = 1.0f;
         imeComposing = false;
         imeComposition.clear();
         imeCaretInComp = 0;
-        if (hWnd) SetTimer(hWnd, kTimerCaret, 500, nullptr);
+        ResetCaretBlink();
+        SyncCursorNow();
+    }
+
+    // Visual metrics for the current editing text box in local coordinates (origin = visual top-left)
+    struct EditBoxMetrics {
+        float textW = 0.0f;
+        float textH = 0.0f;
+        float boxW = 44.0f;
+        float boxH = 28.0f;
+        float boundX = 0.0f;
+        float boundY = 0.0f;
+        float lineH = 24.0f;
+    };
+
+    EditBoxMetrics MeasureEditingBox(Gdiplus::Graphics& g, const std::wstring& displayText) const {
+        EditBoxMetrics m{};
+        Gdiplus::Font* pFont = FontCache::Instance().Get(
+            currentFontFamily.c_str(), static_cast<Gdiplus::REAL>(currentFontSize),
+            static_cast<Gdiplus::FontStyle>(currentFontStyle));
+        std::wstring probe = displayText.empty() ? L" " : displayText;
+        Gdiplus::RectF b, bSingle;
+        g.MeasureString(probe.c_str(), -1, pFont, Gdiplus::PointF(0, 0), &b);
+        g.MeasureString(L"Ag", -1, pFont, Gdiplus::PointF(0, 0), &bSingle);
+        m.lineH = std::max(10.0f, bSingle.Height);
+        m.textW = std::max(4.0f, b.Width);
+        m.textH = std::max(m.lineH, b.Height);
+        m.boundX = b.X;
+        m.boundY = b.Y;
+        m.boxW = std::max(m.textW + 10.0f, 44.0f);
+        m.boxH = std::max(m.textH + 4.0f, m.lineH + 4.0f);
+        return m;
+    }
+
+    void ScreenToEditLocal(POINT pt, float& outLx, float& outLy) const {
+        float dx = static_cast<float>(pt.x) - editAnchorX;
+        float dy = static_cast<float>(pt.y) - editAnchorY;
+        float rad = -editAngle * kPi / 180.0f;
+        float scaleSafe = std::max(0.05f, editScale);
+        outLx = (dx * std::cos(rad) - dy * std::sin(rad)) / scaleSafe;
+        outLy = (dx * std::sin(rad) + dy * std::cos(rad)) / scaleSafe;
+    }
+
+    void EditLocalToScreen(float lx, float ly, float& outSx, float& outSy) const {
+        float rad = editAngle * kPi / 180.0f;
+        float scaleSafe = std::max(0.05f, editScale);
+        float sx = lx * scaleSafe;
+        float sy = ly * scaleSafe;
+        outSx = editAnchorX + (sx * std::cos(rad) - sy * std::sin(rad));
+        outSy = editAnchorY + (sx * std::sin(rad) + sy * std::cos(rad));
+    }
+
+    EditTextHitZone HitTestEditingTextBox(POINT pt) const {
+        if (!isEditingText || !screen.IsValid()) return EditTextHitZone::None;
+        Gdiplus::Graphics g(screen.DoubleBufferDC());
+        EditBoxMetrics m = MeasureEditingBox(g, editingText);
+
+        float lx = 0.0f, ly = 0.0f;
+        ScreenToEditLocal(pt, lx, ly);
+
+        float scaleSafe = std::max(0.05f, editScale);
+        float rimOuter = DpiScaleF(9.0f, ActiveUiDpi()) / scaleSafe;
+        float padL = 4.0f, padT = 2.0f;
+        float x0 = -padL, y0 = -padT;
+        float x1 = x0 + m.boxW, y1 = y0 + m.boxH;
+
+        if (lx < x0 - rimOuter || lx > x1 + rimOuter || ly < y0 - rimOuter || ly > y1 + rimOuter) {
+            return EditTextHitZone::None;
+        }
+        // Inner area = I-beam text editing; outer border band (and top grab margin) = move text box!
+        float innerInset = DpiScaleF(3.0f, ActiveUiDpi()) / scaleSafe;
+        if (lx >= x0 + innerInset && lx <= x1 - innerInset &&
+            ly >= y0 + innerInset && ly <= y1 - innerInset) {
+            return EditTextHitZone::Interior;
+        }
+        return EditTextHitZone::Border;
+    }
+
+    // Precisely map a screen click inside the editing text box to a UTF-16 character boundary index
+    int HitTestEditingTextCaret(POINT pt) const {
+        if (!isEditingText || editingText.empty() || !screen.IsValid()) return 0;
+        Gdiplus::Graphics g(screen.DoubleBufferDC());
+        Gdiplus::Font* pFont = FontCache::Instance().Get(
+            currentFontFamily.c_str(), static_cast<Gdiplus::REAL>(currentFontSize),
+            static_cast<Gdiplus::FontStyle>(currentFontStyle));
+        EditBoxMetrics m = MeasureEditingBox(g, editingText);
+
+        float lx = 0.0f, ly = 0.0f;
+        ScreenToEditLocal(pt, lx, ly);
+
+        auto lines = SplitTextLines(editingText);
+        int lineIdx = static_cast<int>(std::floor(ly / std::max(1.0f, m.lineH)));
+        lineIdx = std::max(0, std::min(static_cast<int>(lines.size()) - 1, lineIdx));
+
+        const auto& span = lines[static_cast<size_t>(lineIdx)];
+        std::wstring lineStr = editingText.substr(span.startIdx, span.length);
+        if (lineStr.empty() || lx <= 0.0f) return static_cast<int>(span.startIdx);
+
+        // Walk codepoint boundaries to find closest character boundary to lx
+        size_t bestOff = 0;
+        float bestDist = std::fabs(lx);
+        size_t pos = 0;
+        while (pos < lineStr.size()) {
+            int step = NextCodePointStep(lineStr, static_cast<int>(pos));
+            if (step <= 0) break;
+            pos += static_cast<size_t>(step);
+            float w = MeasureLinePrefixWidth(g, pFont, lineStr, pos);
+            float d = std::fabs(lx - w);
+            if (d <= bestDist) {
+                bestDist = d;
+                bestOff = pos;
+            }
+        }
+        return static_cast<int>(span.startIdx + bestOff);
+    }
+
+    // Move caret vertically across lines preserving horizontal visual X column
+    void MoveCaretVertical(int lineDelta, bool extendSelection) {
+        if (editingText.empty() || !screen.IsValid()) return;
+        auto lines = SplitTextLines(editingText);
+        if (lines.size() <= 1) return;
+
+        int safeCaret = std::max(0, std::min(editingCaretIndex, static_cast<int>(editingText.size())));
+        int curLine = 0;
+        size_t curCol = 0;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            size_t end = lines[i].startIdx + lines[i].length;
+            if (static_cast<size_t>(safeCaret) >= lines[i].startIdx && static_cast<size_t>(safeCaret) <= end) {
+                curLine = static_cast<int>(i);
+                curCol = static_cast<size_t>(safeCaret) - lines[i].startIdx;
+                break;
+            }
+        }
+
+        int targetLine = std::max(0, std::min(static_cast<int>(lines.size()) - 1, curLine + lineDelta));
+        if (targetLine == curLine) return;
+
+        Gdiplus::Graphics g(screen.DoubleBufferDC());
+        Gdiplus::Font* pFont = FontCache::Instance().Get(
+            currentFontFamily.c_str(), static_cast<Gdiplus::REAL>(currentFontSize),
+            static_cast<Gdiplus::FontStyle>(currentFontStyle));
+        std::wstring curStr = editingText.substr(lines[static_cast<size_t>(curLine)].startIdx,
+                                                 lines[static_cast<size_t>(curLine)].length);
+        float targetX = MeasureLinePrefixWidth(g, pFont, curStr, curCol);
+
+        const auto& dstSpan = lines[static_cast<size_t>(targetLine)];
+        std::wstring dstStr = editingText.substr(dstSpan.startIdx, dstSpan.length);
+        size_t bestOff = 0;
+        float bestDist = targetX;
+        size_t pos = 0;
+        while (pos < dstStr.size()) {
+            int step = NextCodePointStep(dstStr, static_cast<int>(pos));
+            if (step <= 0) break;
+            pos += static_cast<size_t>(step);
+            float w = MeasureLinePrefixWidth(g, pFont, dstStr, pos);
+            float d = std::fabs(targetX - w);
+            if (d <= bestDist) {
+                bestDist = d;
+                bestOff = pos;
+            }
+        }
+        editingCaretIndex = static_cast<int>(dstSpan.startIdx + bestOff);
+        if (!extendSelection) editingSelAnchor = editingCaretIndex;
+        ResetCaretBlink();
     }
 
     bool CommitEditingText() {
         if (!isEditingText) return false;
+        int origIdx = editingOrigIndex;
+
         if (editingText.empty()) {
-            // If user cleared an existing text box completely, delete it with undo support
-            if (editingOrigIndex >= 0 && editingOrigIndex < static_cast<int>(shapes.size())) {
+            if (origIdx >= 0 && origIdx < static_cast<int>(shapes.size())) {
                 history.RecordBeforeChange(shapes);
-                shapes.erase(shapes.begin() + editingOrigIndex);
+                shapes.erase(shapes.begin() + origIdx);
                 selectedIndex = -1;
             }
             ResetEditingTextState();
+            SyncCursorNow();
             return false;
         }
 
         DrawingShape textShape;
         textShape.type = ShapeType::Text;
-        textShape.start = editTextPos;
-        textShape.end = editTextPos;
         textShape.color = currentColor;
         textShape.thickness = currentThickness;
         textShape.text = editingText;
@@ -349,7 +634,8 @@ public:
         textShape.fontFamily = currentFontFamily;
         textShape.fontStyle = currentFontStyle;
 
-        // Measure immediately using double buffer DC so export matches preview 1:1
+        // Measure precisely and anchor by visual top-left (editAnchorX, editAnchorY)
+        // so rotated/scaled text has ZERO shift on commit!
         {
             HDC hBorrowed = nullptr;
             HDC hDC = screen.DoubleBufferDC();
@@ -359,48 +645,95 @@ public:
             }
             if (hDC) {
                 Gdiplus::Graphics g(hDC);
-                EnsureTextShapeMeasured(g, textShape);
+                Gdiplus::Font* pFont = FontCache::Instance().Get(
+                    textShape.fontFamily.c_str(), static_cast<Gdiplus::REAL>(textShape.fontSize),
+                    static_cast<Gdiplus::FontStyle>(textShape.fontStyle));
+                Gdiplus::RectF bounds;
+                g.MeasureString(textShape.text.c_str(), -1, pFont, Gdiplus::PointF(0, 0), &bounds);
+                textShape.origW = std::max(bounds.Width, 4.0f);
+                textShape.origH = std::max(bounds.Height, 4.0f);
+                textShape.origX = bounds.X;
+                textShape.origY = bounds.Y;
+
+                float cxNew = 0.0f, cyNew = 0.0f;
+                EditLocalToScreen(textShape.origW * 0.5f, textShape.origH * 0.5f, cxNew, cyNew);
+                textShape.start.x = static_cast<LONG>(std::lround(cxNew - textShape.origW * textShape.scale * 0.5f));
+                textShape.start.y = static_cast<LONG>(std::lround(cyNew - textShape.origH * textShape.scale * 0.5f));
+                textShape.end.x   = static_cast<LONG>(std::lround(cxNew + textShape.origW * textShape.scale * 0.5f));
+                textShape.end.y   = static_cast<LONG>(std::lround(cyNew + textShape.origH * textShape.scale * 0.5f));
             }
             if (hBorrowed) ReleaseDC(nullptr, hBorrowed);
         }
 
-        history.RecordBeforeChange(shapes);
-        if (editingOrigIndex >= 0 && editingOrigIndex < static_cast<int>(shapes.size())) {
-            shapes[static_cast<size_t>(editingOrigIndex)] = std::move(textShape);
-            selectedIndex = editingOrigIndex;
+        // Only push undo snapshot if something actually changed when re-editing
+        bool changed = true;
+        if (origIdx >= 0 && origIdx < static_cast<int>(shapes.size())) {
+            const auto& old = shapes[static_cast<size_t>(origIdx)];
+            if (old.text == textShape.text && old.color == textShape.color &&
+                old.fontSize == textShape.fontSize && old.fontFamily == textShape.fontFamily &&
+                old.fontStyle == textShape.fontStyle &&
+                std::abs(old.start.x - textShape.start.x) <= 1 &&
+                std::abs(old.start.y - textShape.start.y) <= 1 &&
+                std::fabs(old.angle - textShape.angle) < 0.01f &&
+                std::fabs(old.scale - textShape.scale) < 0.001f) {
+                changed = false;
+            }
+            if (changed) {
+                history.RecordBeforeChange(shapes);
+                shapes[static_cast<size_t>(origIdx)] = std::move(textShape);
+            }
+            selectedIndex = origIdx;
         } else {
+            history.RecordBeforeChange(shapes);
             shapes.push_back(std::move(textShape));
             selectedIndex = static_cast<int>(shapes.size()) - 1;
         }
 
         ResetEditingTextState();
-        return true;
+        SyncCursorNow();
+        return changed;
+    }
+
+    void CancelActiveDrags() {
+        mosaicSliderDrag = 0;
+        isRotatingText = false;
+        isResizingText = false;
+        isResizingGenericShape = false;
+        resizingGenericHandle = -1;
+        isDraggingShape = false;
+        isDraggingEditingText = false;
+        isSelectingEditText = false;
+        isDrawingShape = false;
+        if (isSelecting) {
+            isSelecting = false;
+            if (!selectionDone) selection = RECT{ 0, 0, 0, 0 };
+        }
+        if (isResizing) {
+            isResizing = false;
+            activeHandle = ResizeHandle::None;
+        }
+        shapeMovedDuringDrag = false;
     }
 
     void ResetSessionData() {
+        CancelActiveDrags();
         selection = { 0, 0, 0, 0 };
         selectionDone = false;
-        isSelecting = false;
-        isResizing = false;
         isPossibleClick = false;
-        activeHandle = ResizeHandle::None;
         hasDetectedWindow = false;
+        hasLastLoupeRect = false;
         annotationMode = AnnotationMode::None;
         shapes.clear();
         history.Clear();
         selectedIndex = -1;
-        isDrawingShape = false;
-        isDraggingShape = false;
-        isRotatingText = false;
-        isResizingText = false;
         ResetEditingTextState();
         isHoveringRoundRadius = false;
         editingRoundRadiusStr.clear();
         mosaicShapeMode = 0;
-        mosaicSliderDrag = 0;
         showMosaicCursor = false;
         circleOnBuffer = false;
         hoveredButtonIndex = -1;
+        hasHoveredSubControl = false;
         StopToolbarSlideIn();
         scrollSession.CancelSilent();
         longPreviewActive = false;
@@ -437,39 +770,6 @@ public:
         return ResizeHandle::None;
     }
 
-    bool IsPointInEditingText(POINT pt, float& outW, float& outH) const {
-        if (!isEditingText) return false;
-        HDC hDC = screen.DoubleBufferDC();
-        HDC borrowed = nullptr;
-        if (!hDC) {
-            borrowed = GetDC(hWnd);
-            hDC = borrowed;
-        }
-        {
-            Gdiplus::Graphics g(hDC);
-            Gdiplus::Font* pFont = FontCache::Instance().Get(
-                currentFontFamily.c_str(), static_cast<Gdiplus::REAL>(currentFontSize),
-                static_cast<Gdiplus::FontStyle>(currentFontStyle));
-            std::wstring txt = editingText.empty() ? L" " : editingText;
-            Gdiplus::RectF b;
-            g.MeasureString(txt.c_str(), -1, pFont, Gdiplus::PointF(0, 0), &b);
-            outW = std::max(b.Width, 40.0f);
-            outH = std::max(b.Height, 20.0f);
-        }
-        if (borrowed) ReleaseDC(hWnd, borrowed);
-
-        float cx = editTextPos.x + outW * 0.5f;
-        float cy = editTextPos.y + outH * 0.5f;
-        float dx = pt.x - cx;
-        float dy = pt.y - cy;
-        float rad = -editAngle * 3.14159265f / 180.0f;
-        float scaleSafe = std::max(0.05f, editScale);
-        float lx = (dx * std::cos(rad) - dy * std::sin(rad)) / scaleSafe;
-        float ly = (dx * std::sin(rad) + dy * std::cos(rad)) / scaleSafe;
-        return lx >= -outW * 0.5f - 10.0f && lx <= outW * 0.5f + 10.0f &&
-               ly >= -outH * 0.5f - 8.0f && ly <= outH * 0.5f + 8.0f;
-    }
-
     void UpdateImeComposition(LPARAM lParam) {
         HIMC hIMC = ImmGetContext(hWnd);
         if (!hIMC) return;
@@ -501,6 +801,224 @@ public:
         ImmSetCompositionWindow(hIMC, &cf);
         ImmReleaseContext(hWnd, hIMC);
     }
+
+    // ---------- Authoritative Cursor Engine (called from WM_SETCURSOR, WM_MOUSEMOVE, and state changes) ----------
+
+    // Returns true if pt hits an interactive control in the sub-toolbar, and populates outHitRect/outIsIBeam
+    bool HitTestSubToolbarControl(const SubToolbarLayout& sub, POINT pt, RECT& outHitRect, bool& outIsIBeam) const {
+        outIsIBeam = false;
+        if (sub.kind == SubToolbarKind::None || !PtInRect(&sub.box, pt)) return false;
+
+        auto check = [&](const RECT& r, bool ibeam = false) {
+            if (r.right > r.left && r.bottom > r.top && PtInRect(&r, pt)) {
+                outHitRect = r;
+                outIsIBeam = ibeam;
+                return true;
+            }
+            return false;
+        };
+
+        if (sub.kind == SubToolbarKind::Mosaic) {
+            if (check(sub.chipBrush)) return true;
+            if (check(sub.chipRect))  return true;
+            if (check(sub.chipPixel)) return true;
+            if (check(sub.chipBlur))  return true;
+            if (mosaicShapeMode == 0 && check(sub.brushSliderHit)) return true;
+            if (check(sub.qualitySliderHit)) return true;
+            return false;
+        }
+        if (sub.kind == SubToolbarKind::Text) {
+            if (check(sub.fontDecRect))    return true;
+            if (check(sub.fontIncRect))    return true;
+            if (check(sub.fontFamilyRect)) return true;
+        } else {
+            for (int i = 0; i < 3; ++i) {
+                if (check(sub.sizeButtons[i])) return true;
+            }
+            if (sub.kind == SubToolbarKind::Rectangle) {
+                if (check(sub.roundDecRect))         return true;
+                if (check(sub.roundValueRect, true)) return true;
+                if (check(sub.roundIncRect))         return true;
+            }
+        }
+        if (sub.hasColors) {
+            for (int i = 0; i < 12; ++i) {
+                if (check(sub.colorSwatches[i])) return true;
+            }
+        }
+        return false;
+    }
+
+    LPCWSTR SelectionHandleCursor(ResizeHandle h) const {
+        switch (h) {
+            case ResizeHandle::TL:
+            case ResizeHandle::BR:   return IDC_SIZENWSE;
+            case ResizeHandle::TR:
+            case ResizeHandle::BL:   return IDC_SIZENESW;
+            case ResizeHandle::T:
+            case ResizeHandle::B:    return IDC_SIZENS;
+            case ResizeHandle::L:
+            case ResizeHandle::R:    return IDC_SIZEWE;
+            case ResizeHandle::Move: return IDC_SIZEALL;
+            default:                 return IDC_CROSS;
+        }
+    }
+
+    void ApplyCursorForPoint(POINT pt) {
+        // 1. Active drag states lock their exact semantic cursor
+        if (mosaicSliderDrag == 1) { SetCursor(nullptr); return; }
+        if (mosaicSliderDrag == 2) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return; }
+        if (isRotatingText)        { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return; }
+        if (isResizingText) {
+            if (const DrawingShape* selS = SelectedShape()) {
+                SetCursor(LoadCursorW(nullptr, GetRotatedResizeCursor(selS->angle, resizingTextCorner)));
+            } else {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE));
+            }
+            return;
+        }
+        if (isResizingGenericShape) {
+            const DrawingShape* selS = SelectedShape();
+            if (selS && selS->type == ShapeType::Arrow) {
+                SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+            } else {
+                bool nwse = (resizingGenericHandle == 0 || resizingGenericHandle == 2);
+                SetCursor(LoadCursorW(nullptr, nwse ? IDC_SIZENWSE : IDC_SIZENESW));
+            }
+            return;
+        }
+        if (isSelectingEditText)   { SetCursor(LoadCursorW(nullptr, IDC_IBEAM)); return; }
+        if (isDraggingEditingText) { SetCursor(LoadCursorW(nullptr, IDC_SIZEALL)); return; }
+        if (isDraggingShape)       { SetCursor(LoadCursorW(nullptr, IDC_SIZEALL)); return; }
+        if (isDrawingShape) {
+            if (tempShape.type == ShapeType::MosaicBrush) SetCursor(nullptr);
+            else SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+            return;
+        }
+        if (isSelecting) { SetCursor(LoadCursorW(nullptr, IDC_CROSS)); return; }
+        if (isResizing)  { SetCursor(LoadCursorW(nullptr, SelectionHandleCursor(activeHandle))); return; }
+
+        // 2. Pre-selection
+        if (!selectionDone) {
+            SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+            return;
+        }
+
+        // 3. Toolbar & sub-toolbar (enabled controls -> HAND, round input -> IBEAM, chrome/disabled -> ARROW)
+        ToolbarLayout mainLayout = BuildMainLayout();
+        SubToolbarLayout subLayout = BuildSubLayout(mainLayout);
+
+        if (PtInRect(&mainLayout.barBox, pt)) {
+            for (const auto& btn : mainLayout.buttons) {
+                if (PtInRect(&btn.rect, pt)) {
+                    SetCursor(LoadCursorW(nullptr, btn.enabled ? IDC_HAND : IDC_ARROW));
+                    return;
+                }
+            }
+            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            return;
+        }
+        if (subLayout.kind != SubToolbarKind::None && PtInRect(&subLayout.box, pt)) {
+            RECT hitR{};
+            bool isIBeam = false;
+            if (HitTestSubToolbarControl(subLayout, pt, hitR, isIBeam)) {
+                SetCursor(LoadCursorW(nullptr, isIBeam ? IDC_IBEAM : IDC_HAND));
+            } else {
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            }
+            return;
+        }
+
+        if (longPreviewActive) {
+            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            return;
+        }
+
+        // 4. Active inline text editor (interior -> IBEAM, dashed rim -> SIZEALL)
+        if (isEditingText) {
+            EditTextHitZone z = HitTestEditingTextBox(pt);
+            if (z == EditTextHitZone::Interior) { SetCursor(LoadCursorW(nullptr, IDC_IBEAM)); return; }
+            if (z == EditTextHitZone::Border)   { SetCursor(LoadCursorW(nullptr, IDC_SIZEALL)); return; }
+        }
+
+        // 5. Selected shape handles (text rotate/resize or generic rect/circle/arrow handles)
+        UINT dpi = ActiveUiDpi();
+        if (const DrawingShape* selS = SelectedShape()) {
+            if (selS->type == ShapeType::Text) {
+                if (HitTestTextRotateHandle(*selS, pt, dpi)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return;
+                }
+                int rh = HitTestTextResizeHandle(*selS, pt, dpi);
+                if (rh >= 0) {
+                    SetCursor(LoadCursorW(nullptr, GetRotatedResizeCursor(selS->angle, rh)));
+                    return;
+                }
+            } else {
+                int gh = HitTestGenericShapeHandle(*selS, pt, dpi);
+                if (gh >= 0) {
+                    if (selS->type == ShapeType::Arrow) {
+                        SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+                    } else {
+                        SetCursor(LoadCursorW(nullptr, (gh == 0 || gh == 2) ? IDC_SIZENWSE : IDC_SIZENESW));
+                    }
+                    return;
+                }
+            }
+        }
+
+        // 6. Inside selection area
+        if (PtInRect(&selection, pt)) {
+            if (annotationMode == AnnotationMode::Mosaic && mosaicShapeMode == 0) {
+                SetCursor(nullptr); // live brush ring cursor replaces system cursor
+                return;
+            }
+            if (annotationMode == AnnotationMode::None) {
+                for (int i = static_cast<int>(shapes.size()) - 1; i >= 0; --i) {
+                    if (HitTestShape(shapes[static_cast<size_t>(i)], pt)) {
+                        SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                        return;
+                    }
+                }
+                SetCursor(LoadCursorW(nullptr, SelectionHandleCursor(HitTestSelectionHandle(pt))));
+                return;
+            }
+            if (annotationMode == AnnotationMode::Text) {
+                for (int i = static_cast<int>(shapes.size()) - 1; i >= 0; --i) {
+                    if (isEditingText && i == editingOrigIndex) continue;
+                    if (shapes[static_cast<size_t>(i)].type == ShapeType::Text &&
+                        HitTestShape(shapes[static_cast<size_t>(i)], pt)) {
+                        SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                        return;
+                    }
+                }
+                // Blank area in Text mode -> I-beam!
+                SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+                return;
+            }
+            SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+            return;
+        }
+
+        // 7. Outside selection: selection border handles OR arrow/cross
+        ResizeHandle rh = HitTestSelectionHandle(pt);
+        if (rh != ResizeHandle::None) {
+            SetCursor(LoadCursorW(nullptr, SelectionHandleCursor(rh)));
+            return;
+        }
+        // Only show crosshair outside selection when re-selecting is allowed (no shapes committed yet)
+        SetCursor(LoadCursorW(nullptr, (shapes.empty() && !isEditingText) ? IDC_CROSS : IDC_ARROW));
+    }
+
+    void SyncCursorNow() {
+        if (!hWnd || !IsWindow(hWnd)) return;
+        POINT scr{};
+        GetCursorPos(&scr);
+        POINT pt{ scr.x - screen.ScreenX(), scr.y - screen.ScreenY() };
+        ApplyCursorForPoint(pt);
+    }
+
+    // ---------- Capture Outputs ----------
 
     HBITMAP ProduceFinalBitmap(bool& outOwned) {
         CommitEditingText();
@@ -545,7 +1063,6 @@ public:
         };
         bool takeOwnership = owned;
         if (!owned && longPreviewActive && hBmp == longFinalHbmp) {
-            // Transfer ownership of longFinalHbmp cleanly to PinWindow
             longFinalHbmp = nullptr;
             takeOwnership = true;
         }
@@ -583,12 +1100,8 @@ public:
         bool started = scrollSession.Start(
             regionScreen, initPtr, screen.SourceStride(),
             screen.ScreenX(), screen.ScreenY(), screen.Width(), screen.Height(),
-            [this](HBITMAP finalBmp, int finalW, int finalH) {
-                OnScrollComplete(finalBmp, finalW, finalH);
-            },
-            [this]() {
-                OnScrollCancel();
-            });
+            [this](HBITMAP finalBmp, int finalW, int finalH) { OnScrollComplete(finalBmp, finalW, finalH); },
+            [this]() { OnScrollCancel(); });
 
         if (!started) {
             ShowWindow(hWnd, SW_SHOW);
@@ -609,7 +1122,6 @@ public:
         longFinalW = finalW;
         longFinalH = finalH;
 
-        // Build fitted high-quality preview bitmap centered on the active monitor
         RECT mon = ActiveMonitorBoundsOverlay();
         UINT dpi = ActiveUiDpi();
         int maxW = std::max(120, static_cast<int>(mon.right - mon.left) - DpiScale(160, dpi));
@@ -629,7 +1141,7 @@ public:
             longViewBmp = std::move(view);
         }
 
-        int vx = mon.left + ((mon.right - mon.left) - vw) / 2;
+        int vx = static_cast<int>(mon.left) + (static_cast<int>(mon.right - mon.left) - vw) / 2;
         int vy = static_cast<int>(mon.top) +
                  std::max(DpiScale(36, dpi), static_cast<int>((mon.bottom - mon.top) - vh - DpiScale(60, dpi)) / 2);
         selection = RECT{ vx, vy, vx + vw, vy + vh };
@@ -644,6 +1156,7 @@ public:
             SetForegroundWindow(hWnd);
             StartToolbarSlideIn();
             InvalidateRect(hWnd, nullptr, FALSE);
+            SyncCursorNow();
         }
     }
 
@@ -652,6 +1165,7 @@ public:
             ShowWindow(hWnd, SW_SHOW);
             SetForegroundWindow(hWnd);
             InvalidateRect(hWnd, nullptr, FALSE);
+            SyncCursorNow();
         }
     }
 
@@ -663,7 +1177,19 @@ public:
             POINT origin{};
             mosaic.GetBrush(selection, g_config.mosaic_block, g_config.mosaic_style, origin);
         }
+        // Update live mosaic ring visibility immediately when toggling via keyboard or toolbar
+        if (annotationMode == AnnotationMode::Mosaic && mosaicShapeMode == 0 &&
+            hasMousePos && PtInRect(&selection, lastMousePt)) {
+            showMosaicCursor = true;
+            mosaicCursorPt = lastMousePt;
+            circleLastRect = MosaicCursorRect(mosaicCursorPt);
+            circleOnBuffer = true;
+        } else {
+            showMosaicCursor = false;
+            circleOnBuffer = false;
+        }
         InvalidateRect(hWnd, nullptr, FALSE);
+        SyncCursorNow();
     }
 
     void HandleToolbarAction(ToolAction act) {
@@ -686,11 +1212,13 @@ public:
                     history.Undo(shapes);
                 }
                 InvalidateRect(hWnd, nullptr, FALSE);
+                SyncCursorNow();
                 break;
             case ToolAction::Redo:
                 selectedIndex = -1;
                 history.Redo(shapes);
                 InvalidateRect(hWnd, nullptr, FALSE);
+                SyncCursorNow();
                 break;
             case ToolAction::Save:    DoSaveAs(); break;
             case ToolAction::Cancel:  SendMessageW(hWnd, WM_CLOSE, 0, 0); break;
@@ -733,7 +1261,6 @@ public:
                 g.DrawLine(&p, cx - 5.8f * s, cy + 2.5f * s, cx - 7.2f * s, cy + 7.2f * s);
                 break;
             case ToolAction::Highlighter: {
-                // Chisel-tip highlighter marker + highlight bar
                 Pen hiBar(Color(150, col.GetR(), col.GetG(), col.GetB()), 3.0f * s);
                 hiBar.SetStartCap(LineCapRound);
                 hiBar.SetEndCap(LineCapRound);
@@ -761,7 +1288,6 @@ public:
                 break;
             }
             case ToolAction::Step: {
-                // Circled "1" badge icon
                 g.DrawEllipse(&p, cx - 7.2f * s, cy - 7.2f * s, 14.4f * s, 14.4f * s);
                 Font* f = FontCache::Instance().Get(L"Segoe UI", 10.5f * s, FontStyleBold, UnitPixel);
                 StringFormat sf;
@@ -783,15 +1309,13 @@ public:
                 g.DrawLine(&p, cx - 3.2f * s, cy + 5.2f * s, cx, cy + 8.4f * s);
                 g.DrawLine(&p, cx + 3.2f * s, cy + 5.2f * s, cx, cy + 8.4f * s);
                 break;
-            case ToolAction::Pin: {
-                // Tilted pushpin icon
+            case ToolAction::Pin:
                 g.DrawLine(&p, cx - 1.5f * s, cy - 7.5f * s, cx + 7.5f * s, cy + 1.5f * s);
                 g.DrawLine(&p, cx + 1.2f * s, cy - 4.8f * s, cx - 3.2f * s, cy - 0.4f * s);
                 g.DrawLine(&p, cx + 4.8f * s, cy - 1.2f * s, cx + 0.4f * s, cy + 3.2f * s);
                 g.DrawLine(&p, cx - 5.5f * s, cy - 2.5f * s, cx + 2.5f * s, cy + 5.5f * s);
                 g.DrawLine(&p, cx - 1.8f * s, cy + 1.8f * s, cx - 7.4f * s, cy + 7.4f * s);
                 break;
-            }
             case ToolAction::Undo: {
                 Pen up(col, 1.8f * s);
                 up.SetStartCap(LineCapRound);
@@ -831,9 +1355,15 @@ public:
         }
     }
 
+    bool IsSubHovered(const RECT& r) const {
+        return hasHoveredSubControl && EqualRect(&r, &hoveredSubControlRect) != FALSE;
+    }
+
     void DrawSubChip(Gdiplus::Graphics& g, const RECT& r, bool active, const wchar_t* text, UINT dpi) const {
         using namespace Gdiplus;
-        SolidBrush bg(active ? Color(255, 0, 174, 255) : Color(255, 58, 58, 66));
+        Color col = active ? Color(255, 0, 174, 255)
+                           : (IsSubHovered(r) ? Color(255, 76, 78, 88) : Color(255, 58, 58, 66));
+        SolidBrush bg(col);
         FillRoundedRectangle(g, &bg, static_cast<REAL>(r.left), static_cast<REAL>(r.top),
                              static_cast<REAL>(r.right - r.left), static_cast<REAL>(r.bottom - r.top),
                              DpiScaleF(4.0f, dpi));
@@ -893,11 +1423,13 @@ public:
                      &sfL, &vBrush);
     }
 
-    // Precision magnifier + live pixel color picker
-    void DrawLoupe(HDC hMemDC, Gdiplus::Graphics& g) const {
+    void DrawLoupe(HDC hMemDC, Gdiplus::Graphics& g) {
         if (!hasMousePos) return;
         bool showLoupe = (!selectionDone || isSelecting || (isResizing && activeHandle != ResizeHandle::Move));
-        if (!showLoupe) return;
+        if (!showLoupe) {
+            hasLastLoupeRect = false;
+            return;
+        }
 
         POINT pt = lastMousePt;
         if (pt.x < 0 || pt.y < 0 || pt.x >= screen.Width() || pt.y >= screen.Height()) return;
@@ -911,7 +1443,7 @@ public:
         int cellPx = std::max(6, S(9));
         int magW = kGridW * cellPx;
         int magH = kGridH * cellPx;
-        int infoH = S(54);
+        int infoH = S(62);
         int cardW = magW + S(4);
         int cardH = magH + infoH + S(4);
         int offset = S(20);
@@ -923,8 +1455,10 @@ public:
         if (lx < mon.left + S(4)) lx = mon.left + S(4);
         if (ly < mon.top + S(4))  ly = mon.top + S(4);
 
+        lastLoupeRect = RECT{ lx - 4, ly - 4, lx + cardW + 8, ly + cardH + 8 };
+        hasLastLoupeRect = true;
+
         using namespace Gdiplus;
-        // Card shadow + container
         SolidBrush shadow(Color(90, 0, 0, 0));
         FillRoundedRectangle(g, &shadow, static_cast<REAL>(lx + 2), static_cast<REAL>(ly + 3),
                              static_cast<REAL>(cardW), static_cast<REAL>(cardH), DpiScaleF(8.0f, dpi));
@@ -932,12 +1466,10 @@ public:
         FillRoundedRectangle(g, &bg, static_cast<REAL>(lx), static_cast<REAL>(ly),
                              static_cast<REAL>(cardW), static_cast<REAL>(cardH), DpiScaleF(7.0f, dpi));
 
-        // Magnified pixel grid via crisp nearest-neighbor StretchBlt directly from frozen DIB
         int gx = lx + S(2);
         int gy = ly + S(2);
         int srcX = pt.x - kGridW / 2;
         int srcY = pt.y - kGridH / 2;
-        // Clamp safe source rectangle and fill out-of-bounds dark
         SolidBrush darkBg(Color(255, 12, 12, 14));
         g.FillRectangle(&darkBg, gx, gy, magW, magH);
 
@@ -955,14 +1487,9 @@ public:
             StretchBlt(hMemDC, dx, dy, dw, dh, screen.SourceDC(), sx0, sy0, sx1 - sx0, sy1 - sy0, SRCCOPY);
         }
 
-        // Subtle pixel grid + brand blue center pixel crosshair
         Pen gridPen(Color(45, 255, 255, 255), 1.0f);
-        for (int ix = 1; ix < kGridW; ++ix) {
-            g.DrawLine(&gridPen, gx + ix * cellPx, gy, gx + ix * cellPx, gy + magH);
-        }
-        for (int iy = 1; iy < kGridH; ++iy) {
-            g.DrawLine(&gridPen, gx, gy + iy * cellPx, gx + magW, gy + iy * cellPx);
-        }
+        for (int ix = 1; ix < kGridW; ++ix) g.DrawLine(&gridPen, gx + ix * cellPx, gy, gx + ix * cellPx, gy + magH);
+        for (int iy = 1; iy < kGridH; ++iy) g.DrawLine(&gridPen, gx, gy + iy * cellPx, gx + magW, gy + iy * cellPx);
 
         int centerBoxX = gx + (kGridW / 2) * cellPx;
         int centerBoxY = gy + (kGridH / 2) * cellPx;
@@ -975,7 +1502,6 @@ public:
         Pen centerPen(Color(255, 0, 174, 255), DpiScaleF(1.8f, dpi));
         g.DrawRectangle(&centerPen, centerBoxX, centerBoxY, cellPx, cellPx);
 
-        // Read center pixel color O(1)
         uint8_t r = 0, gr = 0, b = 0;
         screen.GetPixelRgb(pt.x, pt.y, r, gr, b);
 
@@ -990,7 +1516,7 @@ public:
             swprintf_s(infoLine1, L"POS (%d, %d)", pt.x + screen.ScreenX(), pt.y + screen.ScreenY());
         }
 
-        int iy = gy + magH + S(5);
+        int iy = gy + magH + S(6);
         int swSz = S(14);
         SolidBrush swatch(Color(255, r, gr, b));
         FillRoundedRectangle(g, &swatch, static_cast<REAL>(gx + S(6)), static_cast<REAL>(iy + S(2)),
@@ -999,28 +1525,134 @@ public:
         DrawRoundedRectangle(g, &swatchRim, static_cast<REAL>(gx + S(6)), static_cast<REAL>(iy + S(2)),
                              static_cast<REAL>(swSz), static_cast<REAL>(swSz), DpiScaleF(3.0f, dpi));
 
-        Font* monoFont = FontCache::Instance().Get(L"Consolas", DpiScaleF(11.0f, dpi), FontStyleBold, UnitPixel);
-        Font* smallFont = FontCache::Instance().Get(L"Microsoft YaHei", DpiScaleF(10.0f, dpi), FontStyleRegular, UnitPixel);
+        Font* monoFont  = FontCache::Instance().Get(L"Consolas", DpiScaleF(11.5f, dpi), FontStyleBold, UnitPixel);
+        Font* smallFont = FontCache::Instance().Get(L"Microsoft YaHei", DpiScaleF(10.5f, dpi), FontStyleRegular, UnitPixel);
         SolidBrush whiteBrush(Color(255, 240, 242, 248));
         SolidBrush subBrush(Color(255, 165, 168, 178));
 
         g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
         g.DrawString(hexBuf, -1, monoFont, PointF(static_cast<REAL>(gx + S(25)), static_cast<REAL>(iy + S(1))), &whiteBrush);
-        g.DrawString(infoLine1, -1, smallFont, PointF(static_cast<REAL>(gx + S(6)), static_cast<REAL>(iy + S(20))), &subBrush);
+        g.DrawString(infoLine1, -1, smallFont, PointF(static_cast<REAL>(gx + S(6)), static_cast<REAL>(iy + S(21))), &subBrush);
 
         if (!copiedHexFeedback.empty() && GetTickCount() < copiedHexExpireTick) {
             SolidBrush okBrush(Color(255, 46, 204, 113));
             std::wstring msg = L"已复制 " + copiedHexFeedback;
-            g.DrawString(msg.c_str(), -1, smallFont, PointF(static_cast<REAL>(gx + S(6)), static_cast<REAL>(iy + S(35))), &okBrush);
+            g.DrawString(msg.c_str(), -1, smallFont, PointF(static_cast<REAL>(gx + S(6)), static_cast<REAL>(iy + S(39))), &okBrush);
         } else {
             wchar_t rgbBuf[48] = {};
             swprintf_s(rgbBuf, L"RGB(%u,%u,%u)  C复制", r, gr, b);
-            g.DrawString(rgbBuf, -1, smallFont, PointF(static_cast<REAL>(gx + S(6)), static_cast<REAL>(iy + S(35))), &subBrush);
+            g.DrawString(rgbBuf, -1, smallFont, PointF(static_cast<REAL>(gx + S(6)), static_cast<REAL>(iy + S(39))), &subBrush);
         }
 
         Pen outerRim(Color(255, 68, 70, 78), 1.0f);
         DrawRoundedRectangle(g, &outerRim, static_cast<REAL>(lx), static_cast<REAL>(ly),
                              static_cast<REAL>(cardW - 1), static_cast<REAL>(cardH - 1), DpiScaleF(7.0f, dpi));
+    }
+
+    void DrawActiveTextEditor(Gdiplus::Graphics& g) {
+        using namespace Gdiplus;
+        Font* pFont = FontCache::Instance().Get(currentFontFamily.c_str(),
+                                                static_cast<REAL>(currentFontSize),
+                                                static_cast<FontStyle>(currentFontStyle));
+        SolidBrush txtBrush{ Color(currentColor) };
+        g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+
+        int safeCaret = std::max(0, std::min(editingCaretIndex, static_cast<int>(editingText.size())));
+        std::wstring prefix = editingText.substr(0, static_cast<size_t>(safeCaret));
+        std::wstring comp = imeComposing ? imeComposition : std::wstring();
+        std::wstring suffix = editingText.substr(static_cast<size_t>(safeCaret));
+        std::wstring displayText = prefix + comp + suffix;
+
+        EditBoxMetrics m = MeasureEditingBox(g, displayText);
+        float scaleSafe = std::max(0.05f, editScale);
+
+        GraphicsState st = g.Save();
+        g.TranslateTransform(editAnchorX, editAnchorY);
+        g.RotateTransform(editAngle);
+        g.ScaleTransform(scaleSafe, scaleSafe);
+
+        // 1. Subtle translucent editor backing & dashed grab border
+        SolidBrush editBg(Color(35, 0, 0, 0));
+        g.FillRectangle(&editBg, -4.0f, -2.0f, m.boxW, m.boxH);
+
+        // 2. Selection highlight across single or multiple lines
+        int selS = 0, selE = 0;
+        GetTextSelectionRange(selS, selE);
+        if (selE > selS && !imeComposing) {
+            SolidBrush selBg(Color(110, 0, 174, 255));
+            auto lines = SplitTextLines(editingText);
+            for (size_t li = 0; li < lines.size(); ++li) {
+                int lStart = static_cast<int>(lines[li].startIdx);
+                int lEnd = lStart + static_cast<int>(lines[li].length);
+                int hiS = std::max(selS, lStart);
+                int hiE = std::min(selE, lEnd);
+                if (hiE > hiS || (selS <= lEnd && selE > lEnd)) {
+                    std::wstring lineStr = editingText.substr(lines[li].startIdx, lines[li].length);
+                    float x0 = MeasureLinePrefixWidth(g, pFont, lineStr, static_cast<size_t>(hiS - lStart));
+                    float x1 = MeasureLinePrefixWidth(g, pFont, lineStr, static_cast<size_t>(std::max(hiS, hiE) - lStart));
+                    if (selE > lEnd) x1 += 8.0f; // show newline selection visually
+                    g.FillRectangle(&selBg, x0, li * m.lineH, std::max(4.0f, x1 - x0), m.lineH);
+                }
+            }
+        }
+
+        // 3. Render text + IME underline
+        if (!displayText.empty()) {
+            g.DrawString(displayText.c_str(), -1, pFont, PointF(-m.boundX, -m.boundY), &txtBrush);
+        }
+
+        // Compute exact caret local position (x, y) using typographic prefix width
+        std::wstring beforeCaret = prefix + (comp.empty() ? std::wstring()
+            : comp.substr(0, static_cast<size_t>(std::max(0, std::min(imeCaretInComp, static_cast<int>(comp.size()))))));
+        auto beforeLines = SplitTextLines(beforeCaret);
+        int caretLine = std::max(0, static_cast<int>(beforeLines.size()) - 1);
+        const auto& clSpan = beforeLines[static_cast<size_t>(caretLine)];
+        std::wstring curLineStr = beforeCaret.substr(clSpan.startIdx, clSpan.length);
+        float caretX = MeasureLinePrefixWidth(g, pFont, curLineStr, curLineStr.size());
+        float caretY = caretLine * m.lineH + 1.0f;
+
+        if (!comp.empty()) {
+            auto prefLines = SplitTextLines(prefix);
+            const auto& plSpan = prefLines.back();
+            std::wstring plStr = prefix.substr(plSpan.startIdx, plSpan.length);
+            float compStartX = MeasureLinePrefixWidth(g, pFont, plStr, plStr.size());
+            float compW = MeasureLinePrefixWidth(g, pFont, comp, comp.size());
+            Pen ulPen(Color(currentColor), 1.4f / scaleSafe);
+            g.DrawLine(&ulPen, compStartX, (prefLines.size() - 1) * m.lineH + m.lineH - 2.0f,
+                       compStartX + compW, (prefLines.size() - 1) * m.lineH + m.lineH - 2.0f);
+        }
+
+        // Save screen caret coordinates for IME candidate window
+        EditLocalToScreen(caretX, caretY + m.lineH, editCaretScreenX, editCaretScreenY);
+
+        // Steady-on caret right after typing/clicking, then smooth 500ms blink
+        if (((GetTickCount() - caretBlinkStartTick) / 500) % 2 == 0) {
+            Pen caretPen(Color(currentColor), 2.0f / scaleSafe);
+            g.DrawLine(&caretPen, caretX, caretY, caretX, caretY + std::max(8.0f, m.lineH - 2.0f));
+        }
+
+        // Dashed border (rim acts as drag-to-move handle)
+        Pen inputBorder(Color(210, 0, 174, 255), 1.3f / scaleSafe);
+        inputBorder.SetDashStyle(DashStyleDash);
+        g.DrawRectangle(&inputBorder, -4.0f, -2.0f, m.boxW, m.boxH);
+
+        g.Restore(st);
+
+        // Update tight screen-space bounding rect for localized caret blink invalidation
+        float sx[4], sy[4];
+        EditLocalToScreen(-12.0f, -10.0f, sx[0], sy[0]);
+        EditLocalToScreen(m.boxW + 12.0f, -10.0f, sx[1], sy[1]);
+        EditLocalToScreen(m.boxW + 12.0f, m.boxH + 10.0f, sx[2], sy[2]);
+        EditLocalToScreen(-12.0f, m.boxH + 10.0f, sx[3], sy[3]);
+        float minX = sx[0], maxX = sx[0], minY = sy[0], maxY = sy[0];
+        for (int i = 1; i < 4; ++i) {
+            minX = std::min(minX, sx[i]); maxX = std::max(maxX, sx[i]);
+            minY = std::min(minY, sy[i]); maxY = std::max(maxY, sy[i]);
+        }
+        lastEditInvalidRect = RECT{
+            static_cast<LONG>(std::floor(minX)), static_cast<LONG>(std::floor(minY)),
+            static_cast<LONG>(std::ceil(maxX)),  static_cast<LONG>(std::ceil(maxY))
+        };
     }
 
     void DrawOverlay(HDC hdc) {
@@ -1036,7 +1668,7 @@ public:
         pr.bottom = std::min(static_cast<LONG>(h), pr.bottom);
         if (pr.right <= pr.left || pr.bottom <= pr.top) return;
 
-        // 1. Copy pre-darkened screen background for dirty rect only
+        // 1. Copy pre-darkened screen background for dirty rect
         BitBlt(hMemDC, pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top,
                screen.MaskedDC(), pr.left, pr.top, SRCCOPY);
 
@@ -1071,152 +1703,31 @@ public:
                 }
             }
 
-            // 3. Draw committed annotation shapes (skip shapes completely outside dirty rect!)
-            for (size_t i = 0; i < shapes.size(); ++i) {
-                if (isEditingText && static_cast<int>(i) == editingOrigIndex) continue;
-                RECT sb = GetShapeBounds(shapes[i]);
-                RECT inter{};
-                if (!IntersectRect(&inter, &sb, &pr)) continue;
-                DrawShape(g, shapes[i], 0, 0, &mosaic, &normSel);
-            }
+            // 3. Draw committed & in-progress shapes strictly clipped inside selection bounds
+            {
+                GraphicsState clipSt = g.Save();
+                g.SetClip(Rect(normSel.left, normSel.top, normSel.right - normSel.left, normSel.bottom - normSel.top),
+                          CombineModeIntersect);
 
-            // 4. Draw selection highlight & handles for selected shape
-            if (const DrawingShape* selShp = SelectedShape()) {
-                if (!(isEditingText && selectedIndex == editingOrigIndex)) {
-                    DrawShapeSelectionOverlay(g, *selShp, dpi);
+                for (size_t i = 0; i < shapes.size(); ++i) {
+                    if (isEditingText && static_cast<int>(i) == editingOrigIndex) continue;
+                    RECT sb = GetShapeBounds(shapes[i]);
+                    RECT inter{};
+                    if (!IntersectRect(&inter, &sb, &pr)) continue;
+                    DrawShape(g, shapes[i], 0, 0, &mosaic, &normSel);
                 }
+                if (isDrawingShape) {
+                    DrawShape(g, tempShape, 0, 0, &mosaic, &normSel);
+                }
+                g.Restore(clipSt);
             }
 
-            // 5. Draw active inline editing text (with IME composition + caret + select-all highlight)
+            // 4. Active inline text editor (unclipped so editing rim remains visible near selection edges)
             if (isEditingText) {
-                Font* pFont = FontCache::Instance().Get(currentFontFamily.c_str(),
-                                                        static_cast<REAL>(currentFontSize),
-                                                        static_cast<FontStyle>(currentFontStyle));
-                SolidBrush txtBrush{ Color(currentColor) };
-                g.SetTextRenderingHint(TextRenderingHintAntiAlias);
-
-                int safeCaret = std::max(0, std::min(editingCaretIndex, static_cast<int>(editingText.size())));
-                std::wstring prefix = editingText.substr(0, static_cast<size_t>(safeCaret));
-                std::wstring comp = imeComposing ? imeComposition : std::wstring();
-                std::wstring suffix = editingText.substr(static_cast<size_t>(safeCaret));
-                std::wstring displayText = prefix + comp + suffix;
-                if (displayText.empty()) displayText = L" ";
-
-                RectF bound;
-                g.MeasureString(displayText.c_str(), -1, pFont, PointF(0, 0), &bound);
-                float ew = std::max(bound.Width, 8.0f);
-                float eh = std::max(bound.Height, static_cast<float>(currentFontSize));
-                float cx = editTextPos.x + ew * 0.5f;
-                float cy = editTextPos.y + eh * 0.5f;
-                float left = -ew * 0.5f - bound.X;
-                float top = -eh * 0.5f - bound.Y;
-
-                float scaleSafe = std::max(0.05f, editScale);
-                GraphicsState st = g.Save();
-                g.TranslateTransform(cx, cy);
-                g.RotateTransform(editAngle);
-                g.ScaleTransform(scaleSafe, scaleSafe);
-
-                // Select-all visual highlight
-                if (editingSelectAll && !editingText.empty()) {
-                    SolidBrush selBg(Color(95, 0, 174, 255));
-                    g.FillRectangle(&selBg, -ew * 0.5f, -eh * 0.5f, ew, eh);
-                }
-
-                // Multi-line aware caret & text rendering
-                float caretX = left;
-                float caretY = -eh * 0.5f + 2.0f;
-                float lineH = eh;
-
-                // Measure single-line height for multi-line caret calculation
-                RectF singleLineB;
-                g.MeasureString(L"Ag", -1, pFont, PointF(0, 0), &singleLineB);
-                if (singleLineB.Height > 4.0f) lineH = singleLineB.Height;
-
-                if (displayText.find(L'\n') == std::wstring::npos) {
-                    float prefixW = 0.0f, compW = 0.0f;
-                    if (!prefix.empty()) {
-                        RectF b; g.MeasureString(prefix.c_str(), -1, pFont, PointF(0, 0), &b);
-                        prefixW = b.Width;
-                    }
-                    if (!comp.empty()) {
-                        RectF b; g.MeasureString(comp.c_str(), -1, pFont, PointF(0, 0), &b);
-                        compW = b.Width;
-                    }
-                    float x = left;
-                    if (!prefix.empty()) g.DrawString(prefix.c_str(), -1, pFont, PointF(x, top), &txtBrush);
-                    x += prefixW;
-                    if (!comp.empty()) {
-                        g.DrawString(comp.c_str(), -1, pFont, PointF(x, top), &txtBrush);
-                        Pen ulPen(Color(currentColor), 1.2f / scaleSafe);
-                        g.DrawLine(&ulPen, x, top + eh - 2.0f, x + compW, top + eh - 2.0f);
-                    }
-                    x += compW;
-                    if (!suffix.empty()) g.DrawString(suffix.c_str(), -1, pFont, PointF(x, top), &txtBrush);
-
-                    caretX = left + prefixW;
-                    if (!comp.empty() && imeCaretInComp > 0) {
-                        std::wstring cp = comp.substr(0, static_cast<size_t>(imeCaretInComp));
-                        RectF b; g.MeasureString(cp.c_str(), -1, pFont, PointF(0, 0), &b);
-                        caretX += b.Width;
-                    }
-                    caretY = -eh * 0.5f + 2.0f;
-                    lineH = eh - 4.0f;
-                } else {
-                    g.DrawString(displayText.c_str(), -1, pFont, PointF(left, top), &txtBrush);
-                    std::wstring beforeCaret = prefix + comp.substr(0, static_cast<size_t>(std::max(0, imeCaretInComp)));
-                    int lineIdx = 0;
-                    size_t lastNl = std::wstring::npos;
-                    for (size_t k = 0; k < beforeCaret.size(); ++k) {
-                        if (beforeCaret[k] == L'\n') { ++lineIdx; lastNl = k; }
-                    }
-                    std::wstring curLine = (lastNl == std::wstring::npos) ? beforeCaret : beforeCaret.substr(lastNl + 1);
-                    float curLineW = 0.0f;
-                    if (!curLine.empty()) {
-                        RectF b; g.MeasureString(curLine.c_str(), -1, pFont, PointF(0, 0), &b);
-                        curLineW = b.Width;
-                    }
-                    caretX = left + curLineW;
-                    caretY = -eh * 0.5f + lineIdx * lineH;
-                }
-
-                // Store screen caret for IME candidate window tracking
-                {
-                    float rad = editAngle * 3.14159265f / 180.0f;
-                    float sx = caretX * scaleSafe;
-                    float sy = (caretY + lineH) * scaleSafe;
-                    editCaretScreenX = cx + (sx * std::cos(rad) - sy * std::sin(rad));
-                    editCaretScreenY = cy + (sx * std::sin(rad) + sy * std::cos(rad));
-                }
-
-                if ((GetTickCount() / 500) % 2 == 0) {
-                    Pen caretPen(Color(currentColor), 2.0f / scaleSafe);
-                    g.DrawLine(&caretPen, caretX, caretY, caretX, caretY + std::max(8.0f, lineH));
-                }
-
-                Pen inputBorder(Color(180, 0, 174, 255), 1.2f / scaleSafe);
-                inputBorder.SetDashStyle(DashStyleDash);
-                float bx = -ew * 0.5f - 4.0f;
-                float by = -eh * 0.5f - 2.0f;
-                float bw = std::max(ew + 12.0f, 44.0f);
-                float bh = eh + 4.0f;
-                g.DrawRectangle(&inputBorder, bx, by, bw, bh);
-                g.Restore(st);
-
-                // Cache tight bounding rect for localized caret blink invalidation
-                float maxDim = std::hypot(bw, bh) * scaleSafe * 0.5f + 16.0f;
-                lastEditInvalidRect = RECT{
-                    static_cast<LONG>(cx - maxDim), static_cast<LONG>(cy - maxDim),
-                    static_cast<LONG>(cx + maxDim), static_cast<LONG>(cy + maxDim)
-                };
+                DrawActiveTextEditor(g);
             }
 
-            // 6. Draw in-progress shape
-            if (isDrawingShape) {
-                DrawShape(g, tempShape, 0, 0, &mosaic, &normSel);
-            }
-
-            // 7. Selection crisp brand-blue border & 8 handles
+            // 5. Selection crisp brand-blue border & 8 handles
             Pen borderPen(Color(255, 0, 174, 255), DpiScaleF(2.0f, dpi));
             g.DrawRectangle(&borderPen, static_cast<INT>(normSel.left), static_cast<INT>(normSel.top),
                             static_cast<INT>(normSel.right - normSel.left), static_cast<INT>(normSel.bottom - normSel.top));
@@ -1239,7 +1750,12 @@ public:
                 }
             }
 
-            // 8. Dimension pill badge
+            // 6. Selected shape highlight & handles (drawn ABOVE selection border so rotate/resize handles never clip)
+            if (const DrawingShape* selShp = SelectedShape()) {
+                DrawShapeSelectionOverlay(g, *selShp, dpi);
+            }
+
+            // 7. Dimension pill badge
             std::wstring dimText = longPreviewActive
                 ? (L"长截屏 " + std::to_wstring(longFinalW) + L" × " + std::to_wstring(longFinalH))
                 : (std::to_wstring(normSel.right - normSel.left) + L" × " + std::to_wstring(normSel.bottom - normSel.top));
@@ -1267,7 +1783,7 @@ public:
                          RectF(static_cast<REAL>(lx), static_cast<REAL>(ly), static_cast<REAL>(lw), static_cast<REAL>(lh)),
                          &sfC, &whiteBrush);
 
-            // 9. Floating main toolbar + attribute sub-toolbar + hover tooltip
+            // 8. Floating main toolbar + attribute sub-toolbar + hover tooltip
             if (selectionDone && !isResizing) {
                 ToolbarLayout mainLayout = BuildMainLayout();
                 SubToolbarLayout subLayout = BuildSubLayout(mainLayout);
@@ -1289,7 +1805,6 @@ public:
                     g.TranslateTransform(0.0f, slideDy);
                 }
 
-                // Main toolbar container
                 RECT bb = mainLayout.barBox;
                 SolidBrush shadow(Color(65, 0, 0, 0));
                 FillRoundedRectangle(g, &shadow, static_cast<REAL>(bb.left + 2), static_cast<REAL>(bb.top + 3),
@@ -1304,13 +1819,11 @@ public:
                                      static_cast<REAL>(bb.right - bb.left), static_cast<REAL>(bb.bottom - bb.top),
                                      DpiScaleF(8.0f, dpi));
 
-                // Separators
                 Pen sepPen(Color(255, 58, 60, 68), 1.0f);
                 for (int sx : mainLayout.separatorXs) {
                     g.DrawLine(&sepPen, sx, bb.top + DpiScale(8, dpi), sx, bb.bottom - DpiScale(8, dpi));
                 }
 
-                // Buttons
                 for (size_t i = 0; i < mainLayout.buttons.size(); ++i) {
                     const auto& btn = mainLayout.buttons[i];
                     bool isHovered = (hoveredButtonIndex == static_cast<int>(i)) && btn.enabled;
@@ -1323,7 +1836,7 @@ public:
                         case ToolAction::Highlighter: isActive = (annotationMode == AnnotationMode::Highlighter); break;
                         case ToolAction::Mosaic:      isActive = (annotationMode == AnnotationMode::Mosaic); break;
                         case ToolAction::Step:        isActive = (annotationMode == AnnotationMode::Step); break;
-                        case ToolAction::Text:        isActive = (annotationMode == AnnotationMode::Text); break;
+                        case ToolAction::Text:        isActive = (annotationMode == AnnotationMode::Text || isEditingText); break;
                         default: break;
                     }
 
@@ -1396,14 +1909,14 @@ public:
                                       L"强度", dispBlock, kMosaicBlockMin, kMosaicBlockMax,
                                       mosaicSliderDrag == 2, dpi);
                     } else if (subLayout.kind == SubToolbarKind::Text) {
-                        int dispSize = (!isEditingText && selS && selS->type == ShapeType::Text) ? selS->fontSize : currentFontSize;
-                        std::wstring dispFam = (!isEditingText && selS && selS->type == ShapeType::Text) ? selS->fontFamily : currentFontFamily;
+                        int dispSize = (selS && selS->type == ShapeType::Text) ? selS->fontSize : currentFontSize;
+                        std::wstring dispFam = (selS && selS->type == ShapeType::Text) ? selS->fontFamily : currentFontFamily;
 
-                        SolidBrush btnBg(Color(255, 58, 58, 66));
                         Font* ctrlFont = FontCache::Instance().Get(L"Microsoft YaHei", DpiScaleF(12.0f, dpi), FontStyleBold, UnitPixel);
                         Font* famFont  = FontCache::Instance().Get(L"Microsoft YaHei", DpiScaleF(11.0f, dpi), FontStyleRegular, UnitPixel);
 
                         auto drawSmallBtn = [&](const RECT& r, const wchar_t* t, Font* f) {
+                            SolidBrush btnBg(IsSubHovered(r) ? Color(255, 76, 78, 88) : Color(255, 58, 58, 66));
                             FillRoundedRectangle(g, &btnBg, static_cast<REAL>(r.left), static_cast<REAL>(r.top),
                                                  static_cast<REAL>(r.right - r.left), static_cast<REAL>(r.bottom - r.top),
                                                  DpiScaleF(4.0f, dpi));
@@ -1422,7 +1935,6 @@ public:
                         std::wstring famLabel = dispFam.size() > 9 ? (dispFam.substr(0, 8) + L"..") : dispFam;
                         drawSmallBtn(subLayout.fontFamilyRect, famLabel.c_str(), famFont);
                     } else {
-                        // Size dots (thickness / highlighter width / step diameter)
                         bool isHi = (annotationMode == AnnotationMode::Highlighter) ||
                                     (selS && selS->type == ShapeType::Highlighter);
                         bool isStep = (subLayout.kind == SubToolbarKind::StepBadge);
@@ -1438,6 +1950,12 @@ public:
                         int dotSizes[3] = { DpiScale(6, dpi), DpiScale(10, dpi), DpiScale(14, dpi) };
                         for (int i = 0; i < 3; ++i) {
                             RECT br = subLayout.sizeButtons[i];
+                            if (IsSubHovered(br) && activeVal != values[i]) {
+                                SolidBrush hb(Color(255, 58, 60, 68));
+                                FillRoundedRectangle(g, &hb, static_cast<REAL>(br.left), static_cast<REAL>(br.top),
+                                                     static_cast<REAL>(br.right - br.left), static_cast<REAL>(br.bottom - br.top),
+                                                     DpiScaleF(5.0f, dpi));
+                            }
                             if (activeVal == values[i]) {
                                 Pen selP(Color(220, 0, 174, 255), DpiScaleF(1.5f, dpi));
                                 DrawRoundedRectangle(g, &selP, static_cast<REAL>(br.left), static_cast<REAL>(br.top),
@@ -1452,12 +1970,12 @@ public:
 
                         if (subLayout.kind == SubToolbarKind::Rectangle) {
                             int dispRound = (selS && selS->type == ShapeType::Rectangle) ? selS->roundRadius : g_config.round_radius;
-                            SolidBrush btnBg(Color(255, 58, 58, 66));
                             SolidBrush inputBg(Color(255, 42, 44, 50));
                             Font* ctrlFont = FontCache::Instance().Get(L"Microsoft YaHei", DpiScaleF(12.0f, dpi), FontStyleBold, UnitPixel);
                             Font* lblFont  = FontCache::Instance().Get(L"Microsoft YaHei", DpiScaleF(11.0f, dpi), FontStyleRegular, UnitPixel);
 
-                            FillRoundedRectangle(g, &btnBg, static_cast<REAL>(subLayout.roundDecRect.left), static_cast<REAL>(subLayout.roundDecRect.top),
+                            SolidBrush decBg(IsSubHovered(subLayout.roundDecRect) ? Color(255, 76, 78, 88) : Color(255, 58, 58, 66));
+                            FillRoundedRectangle(g, &decBg, static_cast<REAL>(subLayout.roundDecRect.left), static_cast<REAL>(subLayout.roundDecRect.top),
                                                  static_cast<REAL>(subLayout.roundDecRect.right - subLayout.roundDecRect.left),
                                                  static_cast<REAL>(subLayout.roundDecRect.bottom - subLayout.roundDecRect.top), DpiScaleF(4.0f, dpi));
                             g.DrawString(L"-", -1, ctrlFont,
@@ -1481,7 +1999,8 @@ public:
                                                static_cast<REAL>(subLayout.roundValueRect.right - subLayout.roundValueRect.left),
                                                static_cast<REAL>(subLayout.roundValueRect.bottom - subLayout.roundValueRect.top)), &sfC, &whiteBrush);
 
-                            FillRoundedRectangle(g, &btnBg, static_cast<REAL>(subLayout.roundIncRect.left), static_cast<REAL>(subLayout.roundIncRect.top),
+                            SolidBrush incBg(IsSubHovered(subLayout.roundIncRect) ? Color(255, 76, 78, 88) : Color(255, 58, 58, 66));
+                            FillRoundedRectangle(g, &incBg, static_cast<REAL>(subLayout.roundIncRect.left), static_cast<REAL>(subLayout.roundIncRect.top),
                                                  static_cast<REAL>(subLayout.roundIncRect.right - subLayout.roundIncRect.left),
                                                  static_cast<REAL>(subLayout.roundIncRect.bottom - subLayout.roundIncRect.top), DpiScaleF(4.0f, dpi));
                             g.DrawString(L"+", -1, ctrlFont,
@@ -1491,7 +2010,6 @@ public:
                         }
                     }
 
-                    // Color swatches (7 preset + 4 custom + "+")
                     if (subLayout.hasColors) {
                         uint32_t activeCol = selS ? selS->color : currentColor;
                         const uint32_t* presets = GetPresetColors();
@@ -1515,6 +2033,9 @@ public:
                                     DrawRoundedRectangle(g, &wp, sx - 2, sy - 2, sw + 4, sh + 4, DpiScaleF(5.5f, dpi));
                                     Pen bp(Color(255, 0, 0, 0), 1.0f);
                                     DrawRoundedRectangle(g, &bp, sx - 1, sy - 1, sw + 2, sh + 2, DpiScaleF(4.5f, dpi));
+                                } else if (IsSubHovered(sr)) {
+                                    Pen hp(Color(210, 255, 255, 255), 1.4f);
+                                    DrawRoundedRectangle(g, &hp, sx - 1, sy - 1, sw + 2, sh + 2, DpiScaleF(4.5f, dpi));
                                 } else if (i >= 7) {
                                     Pen rim(Color(255, 86, 88, 96), 1.0f);
                                     DrawRoundedRectangle(g, &rim, sx, sy, sw, sh, DpiScaleF(4.0f, dpi));
@@ -1525,7 +2046,7 @@ public:
                                     }
                                 }
                             } else {
-                                SolidBrush gb(Color(255, 58, 60, 68));
+                                SolidBrush gb(IsSubHovered(sr) ? Color(255, 76, 78, 88) : Color(255, 58, 60, 68));
                                 FillRoundedRectangle(g, &gb, sx, sy, sw, sh, DpiScaleF(4.0f, dpi));
                                 Pen rim(Color(255, 86, 88, 96), 1.0f);
                                 DrawRoundedRectangle(g, &rim, sx, sy, sw, sh, DpiScaleF(4.0f, dpi));
@@ -1538,7 +2059,7 @@ public:
                     }
                 }
 
-                // Hover tooltip pill above/below hovered main button (when not animating)
+                // Hover tooltip pill above/below hovered main button
                 if (slideDy == 0.0f && hoveredButtonIndex >= 0 &&
                     hoveredButtonIndex < static_cast<int>(mainLayout.buttons.size())) {
                     const auto& hbtn = mainLayout.buttons[static_cast<size_t>(hoveredButtonIndex)];
@@ -1570,7 +2091,7 @@ public:
                 if (animSt) g.Restore(animSt);
             }
         } else {
-            // Pre-selection state: highlight hovered window or show guidance pill
+            // Pre-selection state
             if (hasDetectedWindow) {
                 RECT rWin = detectedWindowRect;
                 RECT rcWin{};
@@ -1594,8 +2115,8 @@ public:
                 g.MeasureString(hint, -1, hf, PointF(0, 0), &tb);
                 int bw = static_cast<int>(tb.Width) + DpiScale(36, dpi);
                 int bh = static_cast<int>(tb.Height) + DpiScale(18, dpi);
-                int bx = mon.left + ((mon.right - mon.left) - bw) / 2;
-                int by = mon.top + ((mon.bottom - mon.top) - bh) / 2;
+                int bx = static_cast<int>(mon.left) + (static_cast<int>(mon.right - mon.left) - bw) / 2;
+                int by = static_cast<int>(mon.top) + (static_cast<int>(mon.bottom - mon.top) - bh) / 2;
 
                 SolidBrush bg(Color(195, 16, 16, 20));
                 FillRoundedRectangle(g, &bg, static_cast<REAL>(bx), static_cast<REAL>(by),
@@ -1608,10 +2129,10 @@ public:
             }
         }
 
-        // 10. Magnifier & pixel color picker (before selection / during drag or edge resize)
+        // 9. Magnifier & pixel color picker
         DrawLoupe(hMemDC, g);
 
-        // 11. Live mosaic brush coverage ring cursor
+        // 10. Live mosaic brush coverage ring cursor
         if (showMosaicCursor && annotationMode == AnnotationMode::Mosaic && mosaicShapeMode == 0) {
             REAL br = static_cast<REAL>(g_config.mosaic_brush) * 0.5f;
             REAL mx = static_cast<REAL>(mosaicCursorPt.x);
@@ -1624,7 +2145,7 @@ public:
             g.FillEllipse(&dot, mx - 1.0f, my - 1.0f, 2.0f, 2.0f);
         }
 
-        // 12. Present dirty rect to screen
+        // 11. Present dirty rect
         BitBlt(hdc, pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top,
                hMemDC, pr.left, pr.top, SRCCOPY);
     }
@@ -1648,7 +2169,18 @@ public:
             case WM_ERASEBKGND:
                 return 1;
             case WM_SETCURSOR:
-                return TRUE;
+                if (LOWORD(lParam) == HTCLIENT) {
+                    SyncCursorNow();
+                    return TRUE;
+                }
+                return DefWindowProcW(hWnd, msg, wParam, lParam);
+            case WM_CAPTURECHANGED:
+                // Protect against external focus steal (UAC / Alt+Tab / notifications) locking drag state
+                if (reinterpret_cast<HWND>(lParam) != hWnd) {
+                    CancelActiveDrags();
+                    InvalidateRect(hWnd, nullptr, FALSE);
+                }
+                return 0;
             case WM_TIMER:
                 if (wParam == kTimerCaret && isEditingText) {
                     InvalidateRect(hWnd, &lastEditInvalidRect, FALSE);
@@ -1658,7 +2190,8 @@ public:
                     if (GetTickCount() >= copiedHexExpireTick) {
                         KillTimer(hWnd, kTimerColorFeedback);
                         copiedHexFeedback.clear();
-                        InvalidateRect(hWnd, nullptr, FALSE);
+                        if (hasLastLoupeRect) InvalidateRect(hWnd, &lastLoupeRect, FALSE);
+                        else InvalidateRect(hWnd, nullptr, FALSE);
                     }
                 }
                 return 0;
@@ -1675,7 +2208,7 @@ public:
                 OnLButtonUp(POINT{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) });
                 return 0;
             case WM_RBUTTONUP:
-                SendMessageW(hWnd, WM_CLOSE, 0, 0);
+                OnRButtonUp();
                 return 0;
             case WM_IME_SETCONTEXT: {
                 LRESULT res = DefWindowProcW(hWnd, msg, wParam, lParam);
@@ -1684,11 +2217,7 @@ public:
             }
             case WM_IME_STARTCOMPOSITION:
                 if (isEditingText) {
-                    if (editingSelectAll) {
-                        editingText.clear();
-                        editingCaretIndex = 0;
-                        editingSelectAll = false;
-                    }
+                    if (HasTextSelection()) ReplaceSelectedText(L"");
                     imeComposing = true;
                     imeComposition.clear();
                     imeCaretInComp = 0;
@@ -1700,6 +2229,7 @@ public:
                 if (isEditingText) {
                     UpdateImeComposition(lParam);
                     UpdateImeWindowPosition();
+                    ResetCaretBlink();
                     InvalidateRect(hWnd, nullptr, FALSE);
                 }
                 return DefWindowProcW(hWnd, msg, wParam, lParam);
@@ -1707,6 +2237,7 @@ public:
                 imeComposing = false;
                 imeComposition.clear();
                 imeCaretInComp = 0;
+                ResetCaretBlink();
                 InvalidateRect(hWnd, nullptr, FALSE);
                 return DefWindowProcW(hWnd, msg, wParam, lParam);
             case WM_KEYDOWN:
@@ -1737,12 +2268,41 @@ public:
         }
     }
 
+    void OnRButtonUp() {
+        if (isEditingText) {
+            // Cancel current text edit cleanly without losing existing text or closing overlay
+            ResetEditingTextState();
+            InvalidateRect(hWnd, nullptr, FALSE);
+            SyncCursorNow();
+            return;
+        }
+        if (selectionDone && shapes.empty() && !longPreviewActive && !isSelecting && !isResizing) {
+            // Classic Snipaste/QQ behavior: right-click an unannotated selection clears it to re-select;
+            // right-click again exits capture.
+            selectionDone = false;
+            selection = RECT{ 0, 0, 0, 0 };
+            annotationMode = AnnotationMode::None;
+            selectedIndex = -1;
+            hoveredButtonIndex = -1;
+            hasHoveredSubControl = false;
+            StopToolbarSlideIn();
+            if (g_config.IsWindowMode() && hasMousePos) {
+                RECT rcWin{};
+                hasDetectedWindow = screen.HitTestWindow(lastMousePt, rcWin);
+                if (hasDetectedWindow) detectedWindowRect = rcWin;
+            }
+            InvalidateRect(hWnd, nullptr, FALSE);
+            SyncCursorNow();
+            return;
+        }
+        SendMessageW(hWnd, WM_CLOSE, 0, 0);
+    }
+
     void OnMouseMove(POINT pt) {
         lastMousePt = pt;
         hasMousePos = true;
         showMosaicCursor = false;
 
-        // 1. Active mosaic slider drag (event-driven, zero idle CPU!)
         if (mosaicSliderDrag == 1) {
             int nextVal = SliderValueFromX(pt.x, draggingSliderTrack, kMosaicBrushMin, kMosaicBrushMax);
             if (nextVal != g_config.mosaic_brush) {
@@ -1770,9 +2330,8 @@ public:
             auto& shp = *SelectedShape();
             float cx = (shp.start.x + shp.end.x) * 0.5f;
             float cy = (shp.start.y + shp.end.y) * 0.5f;
-            float curAngle = std::atan2(pt.y - cy, pt.x - cx) * 180.0f / 3.14159265f;
+            float curAngle = std::atan2(pt.y - cy, pt.x - cx) * 180.0f / kPi;
             float nextAngle = initialTextAngle + (curAngle - initialMouseAngle);
-            // Snap to 15-degree increments while holding Shift
             if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
                 nextAngle = std::round(nextAngle / 15.0f) * 15.0f;
             }
@@ -1784,10 +2343,13 @@ public:
             float vx = pt.x - fixedOppositeX;
             float vy = pt.y - fixedOppositeY;
             float dNow = vx * initialScreenDirX + vy * initialScreenDirY;
-            if (dNow > 8.0f && diagonalLocalLength > 0.0f) {
-                shp.scale = std::max(0.1f, std::min(15.0f, dNow / diagonalLocalLength));
-                float projX = fixedOppositeX + dNow * initialScreenDirX;
-                float projY = fixedOppositeY + dNow * initialScreenDirY;
+            if (diagonalLocalLength > 0.0f) {
+                float rawScale = dNow / diagonalLocalLength;
+                shp.scale = std::max(0.15f, std::min(15.0f, rawScale));
+                // Use CLAMPED distance so the opposite corner stays pinned at min/max limits!
+                float dClamped = shp.scale * diagonalLocalLength;
+                float projX = fixedOppositeX + dClamped * initialScreenDirX;
+                float projY = fixedOppositeY + dClamped * initialScreenDirY;
                 float cxNew = (fixedOppositeX + projX) * 0.5f;
                 float cyNew = (fixedOppositeY + projY) * 0.5f;
                 shp.start.x = static_cast<LONG>(std::lround(cxNew - (shp.origW * 0.5f) * shp.scale));
@@ -1797,9 +2359,39 @@ public:
                 shapeMovedDuringDrag = true;
             }
             InvalidateRect(hWnd, nullptr, FALSE);
-        } else if (isDraggingEditingText) {
-            editTextPos.x = pt.x - editingDragOffset.x;
-            editTextPos.y = pt.y - editingDragOffset.y;
+        } else if (isResizingGenericShape && SelectedShape()) {
+            auto& shp = *SelectedShape();
+            bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (shp.type == ShapeType::Arrow) {
+                if (resizingGenericHandle == 0) {
+                    shp.start = shiftDown ? ApplyShiftConstraint(ShapeType::Arrow, shp.end, pt) : pt;
+                } else {
+                    shp.end = shiftDown ? ApplyShiftConstraint(ShapeType::Arrow, shp.start, pt) : pt;
+                }
+            } else {
+                // Anchor opposite corner for 4-corner rect/circle/mosaic resize
+                POINT opp{};
+                if (resizingGenericHandle == 0)      opp = POINT{ genericOrigRect.right, genericOrigRect.bottom };
+                else if (resizingGenericHandle == 1) opp = POINT{ genericOrigRect.left,  genericOrigRect.bottom };
+                else if (resizingGenericHandle == 2) opp = POINT{ genericOrigRect.left,  genericOrigRect.top };
+                else                                 opp = POINT{ genericOrigRect.right, genericOrigRect.top };
+
+                POINT dragged = shiftDown ? ApplyShiftConstraint(shp.type, opp, pt) : pt;
+                shp.start = POINT{ std::min(opp.x, dragged.x), std::min(opp.y, dragged.y) };
+                shp.end   = POINT{ std::max(opp.x, dragged.x), std::max(opp.y, dragged.y) };
+            }
+            shapeMovedDuringDrag = true;
+            InvalidateRect(hWnd, nullptr, FALSE);
+        } else if (isSelectingEditText && isEditingText) {
+            int idx = HitTestEditingTextCaret(pt);
+            if (idx != editingCaretIndex) {
+                editingCaretIndex = idx;
+                ResetCaretBlink();
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+        } else if (isDraggingEditingText && isEditingText) {
+            editAnchorX = static_cast<float>(pt.x) - editingDragOffsetX;
+            editAnchorY = static_cast<float>(pt.y) - editingDragOffsetY;
             InvalidateRect(hWnd, nullptr, FALSE);
         } else if (isDraggingShape && SelectedShape()) {
             int dx = pt.x - shapeDragLastPt.x;
@@ -1825,7 +2417,6 @@ public:
                 }
             } else if (tempShape.type == ShapeType::Highlighter) {
                 if (shiftDown) {
-                    // Shift + Highlighter draws a crisp straight line!
                     POINT constrained = ApplyShiftConstraint(ShapeType::Highlighter, tempShape.start, pt);
                     tempShape.points = { tempShape.start, constrained };
                     InvalidateRect(hWnd, nullptr, FALSE);
@@ -1876,7 +2467,9 @@ public:
             selection = r;
             InvalidateRect(hWnd, nullptr, FALSE);
         } else if (!selectionDone) {
-            // Pure-memory O(N_windows) Z-order hit test (zero DWM IPC!)
+            // Fast localized invalidation when detected window hasn't changed!
+            bool prevHasWin = hasDetectedWindow;
+            RECT prevWinRc = detectedWindowRect;
             if (g_config.IsWindowMode()) {
                 RECT rcWin{};
                 if (screen.HitTestWindow(pt, rcWin)) {
@@ -1888,39 +2481,50 @@ public:
             } else {
                 hasDetectedWindow = false;
             }
-            SetCursor(LoadCursorW(nullptr, IDC_CROSS));
-            InvalidateRect(hWnd, nullptr, FALSE); // updates loupe + hovered window smoothly
+
+            bool winChanged = (prevHasWin != hasDetectedWindow) ||
+                              (hasDetectedWindow && EqualRect(&prevWinRc, &detectedWindowRect) == FALSE);
+            if (winChanged || !hasLastLoupeRect) {
+                InvalidateRect(hWnd, nullptr, FALSE);
+            } else {
+                RECT nextLoupe = ComputeLoupeRect(pt);
+                RECT u{};
+                UnionRect(&u, &lastLoupeRect, &nextLoupe);
+                InvalidateRect(hWnd, &u, FALSE);
+            }
         } else {
-            // Post-selection idle cursor & toolbar hover handling
+            // Post-selection hover tracking
             ToolbarLayout mainLayout = BuildMainLayout();
             SubToolbarLayout subLayout = BuildSubLayout(mainLayout);
 
-            bool onToolbarUi = (PtInRect(&mainLayout.barBox, pt) != FALSE);
             int nextHover = -1;
-            for (size_t i = 0; i < mainLayout.buttons.size(); ++i) {
-                if (PtInRect(&mainLayout.buttons[i].rect, pt)) {
-                    nextHover = static_cast<int>(i);
-                    break;
+            if (PtInRect(&mainLayout.barBox, pt)) {
+                for (size_t i = 0; i < mainLayout.buttons.size(); ++i) {
+                    if (PtInRect(&mainLayout.buttons[i].rect, pt)) {
+                        nextHover = static_cast<int>(i);
+                        break;
+                    }
                 }
             }
 
-            bool onRoundInput = false;
-            if (subLayout.kind != SubToolbarKind::None && PtInRect(&subLayout.box, pt)) {
-                onToolbarUi = true;
-                if (subLayout.kind == SubToolbarKind::Rectangle && PtInRect(&subLayout.roundValueRect, pt)) {
-                    onRoundInput = true;
-                }
-            }
+            RECT nextSubRect{ 0, 0, 0, 0 };
+            bool nextSubIBeam = false;
+            bool nextHasSub = HitTestSubToolbarControl(subLayout, pt, nextSubRect, nextSubIBeam);
+            bool onRoundInput = nextHasSub && nextSubIBeam;
 
             if (onRoundInput != isHoveringRoundRadius) {
                 isHoveringRoundRadius = onRoundInput;
                 editingRoundRadiusStr.clear();
                 InvalidateRect(hWnd, &subLayout.box, FALSE);
             }
-
+            if (nextHasSub != hasHoveredSubControl ||
+                (nextHasSub && EqualRect(&nextSubRect, &hoveredSubControlRect) == FALSE)) {
+                hasHoveredSubControl = nextHasSub;
+                hoveredSubControlRect = nextSubRect;
+                InvalidateRect(hWnd, &subLayout.box, FALSE);
+            }
             if (nextHover != hoveredButtonIndex) {
                 hoveredButtonIndex = nextHover;
-                // Invalidate toolbar + tooltip zone cleanly
                 UINT dpi = ActiveUiDpi();
                 RECT inv = mainLayout.barBox;
                 inv.top -= DpiScale(36, dpi);
@@ -1930,16 +2534,19 @@ public:
                 InvalidateRect(hWnd, &inv, FALSE);
             }
 
-            if (onRoundInput) {
-                SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
-            } else if (onToolbarUi) {
-                SetCursor(LoadCursorW(nullptr, IDC_HAND));
-            } else if (longPreviewActive) {
-                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-            } else {
-                UpdateCanvasCursor(pt);
+            // Show live mosaic brush coverage circle only inside selection & outside toolbar chrome
+            bool onAnyBar = (PtInRect(&mainLayout.barBox, pt) != FALSE) ||
+                            (subLayout.kind != SubToolbarKind::None && PtInRect(&subLayout.box, pt) != FALSE);
+            if (!onAnyBar && !longPreviewActive &&
+                annotationMode == AnnotationMode::Mosaic && mosaicShapeMode == 0 &&
+                PtInRect(&selection, pt)) {
+                showMosaicCursor = true;
+                mosaicCursorPt = pt;
             }
         }
+
+        // Always sync cursor coherently
+        ApplyCursorForPoint(pt);
 
         // Localized mosaic brush coverage circle repaint
         if (showMosaicCursor && !circleOnBuffer) {
@@ -1958,71 +2565,22 @@ public:
         }
     }
 
-    void UpdateCanvasCursor(POINT pt) {
-        UINT dpi = ActiveUiDpi();
-        if (const DrawingShape* selS = SelectedShape()) {
-            if (selS->type == ShapeType::Text) {
-                if (HitTestTextRotateHandle(*selS, pt, dpi)) {
-                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
-                    return;
-                }
-                int rh = HitTestTextResizeHandle(*selS, pt, dpi);
-                if (rh >= 0) {
-                    SetCursor(LoadCursorW(nullptr, rh == 0 ? IDC_SIZENWSE : IDC_SIZENESW));
-                    return;
-                }
-            }
-        }
-
-        if (isEditingText) {
-            float ew = 0, eh = 0;
-            if (IsPointInEditingText(pt, ew, eh)) {
-                SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
-                return;
-            }
-        }
-
-        if (annotationMode == AnnotationMode::Mosaic && mosaicShapeMode == 0 && PtInRect(&selection, pt)) {
-            showMosaicCursor = true;
-            mosaicCursorPt = pt;
-            SetCursor(nullptr);
-            return;
-        }
-
-        if (annotationMode == AnnotationMode::None || annotationMode == AnnotationMode::Text) {
-            for (int i = static_cast<int>(shapes.size()) - 1; i >= 0; --i) {
-                if (annotationMode == AnnotationMode::Text && shapes[static_cast<size_t>(i)].type != ShapeType::Text) continue;
-                if (HitTestShape(shapes[static_cast<size_t>(i)], pt)) {
-                    SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
-                    return;
-                }
-            }
-        }
-
-        if (annotationMode != AnnotationMode::None && PtInRect(&selection, pt)) {
-            SetCursor(LoadCursorW(nullptr, IDC_CROSS));
-            return;
-        }
-
-        switch (HitTestSelectionHandle(pt)) {
-            case ResizeHandle::TL:
-            case ResizeHandle::BR:   SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE)); break;
-            case ResizeHandle::TR:
-            case ResizeHandle::BL:   SetCursor(LoadCursorW(nullptr, IDC_SIZENESW)); break;
-            case ResizeHandle::T:
-            case ResizeHandle::B:    SetCursor(LoadCursorW(nullptr, IDC_SIZENS)); break;
-            case ResizeHandle::L:
-            case ResizeHandle::R:    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE)); break;
-            case ResizeHandle::Move: SetCursor(LoadCursorW(nullptr, IDC_SIZEALL)); break;
-            default:                 SetCursor(LoadCursorW(nullptr, IDC_CROSS)); break;
-        }
-    }
-
     void OnLButtonDblClk(POINT pt) {
         if (!selectionDone || longPreviewActive) return;
 
-        // Allow double-clicking ANY text shape in ANY mode to edit it inline!
+        // If double-clicking inside the ACTIVE editing text box -> select all text cleanly!
+        if (isEditingText && HitTestEditingTextBox(pt) == EditTextHitZone::Interior) {
+            editingSelAnchor = 0;
+            editingCaretIndex = static_cast<int>(editingText.size());
+            ResetCaretBlink();
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return;
+        }
+
+        // Find target text shape BEFORE committing any prior edit so vector mutation never invalidates references!
+        int targetIdx = -1;
         for (int i = static_cast<int>(shapes.size()) - 1; i >= 0; --i) {
+            if (isEditingText && i == editingOrigIndex) continue;
             auto& shp = shapes[static_cast<size_t>(i)];
             if (shp.type != ShapeType::Text || shp.text.empty()) continue;
             if (shp.origW <= 0.0f) {
@@ -2030,28 +2588,70 @@ public:
                 EnsureTextShapeMeasured(g, shp);
             }
             if (HitTestShape(shp, pt)) {
-                CommitEditingText();
-                isEditingText = true;
-                editingOrigIndex = i; // preserved in shapes[] so Esc restores safely!
-                editingText = shp.text;
-                editingSelectAll = false;
-                editingCaretIndex = static_cast<int>(editingText.size());
-                editTextPos.x = static_cast<LONG>(std::lround((shp.start.x + shp.end.x) * 0.5f - shp.origW * 0.5f));
-                editTextPos.y = static_cast<LONG>(std::lround((shp.start.y + shp.end.y) * 0.5f - shp.origH * 0.5f));
-                editAngle = shp.angle;
-                editScale = shp.scale;
-                currentColor = shp.color;
-                currentThickness = shp.thickness;
-                currentFontSize = shp.fontSize;
-                currentFontFamily = shp.fontFamily;
-                currentFontStyle = shp.fontStyle;
-                selectedIndex = i;
-                annotationMode = AnnotationMode::Text;
-                SetTimer(hWnd, kTimerCaret, 500, nullptr);
-                InvalidateRect(hWnd, nullptr, FALSE);
-                return;
+                targetIdx = i;
+                break;
             }
         }
+        if (targetIdx < 0) return;
+
+        // Cancel any transient drag started by the first click of the double-click
+        CancelActiveDrags();
+        if (GetCapture() == hWnd) ReleaseCapture();
+
+        // Commit previous editing text safely, adjusting targetIdx if an empty earlier shape was erased
+        if (isEditingText) {
+            int oldOrig = editingOrigIndex;
+            bool willEraseOld = (editingText.empty() && oldOrig >= 0 && oldOrig < static_cast<int>(shapes.size()));
+            CommitEditingText();
+            if (willEraseOld && oldOrig < targetIdx) {
+                --targetIdx;
+            }
+        }
+        if (targetIdx < 0 || targetIdx >= static_cast<int>(shapes.size())) return;
+
+        // Copy fields by value from stable target shape
+        DrawingShape snapShp = shapes[static_cast<size_t>(targetIdx)];
+        if (snapShp.origW <= 0.0f) {
+            Gdiplus::Graphics g(screen.DoubleBufferDC());
+            EnsureTextShapeMeasured(g, snapShp);
+            shapes[static_cast<size_t>(targetIdx)] = snapShp;
+        }
+
+        // Remember prior tool mode so completing re-edit returns cleanly to it
+        modeBeforeReedit = annotationMode;
+        restoreModeAfterEdit = (annotationMode != AnnotationMode::Text);
+
+        // Compute exact visual top-left anchor from rotated/scaled center so box stays rock-steady
+        float cx = (snapShp.start.x + snapShp.end.x) * 0.5f;
+        float cy = (snapShp.start.y + snapShp.end.y) * 0.5f;
+        float rad = snapShp.angle * kPi / 180.0f;
+        float ox = -snapShp.origW * 0.5f * snapShp.scale;
+        float oy = -snapShp.origH * 0.5f * snapShp.scale;
+
+        isEditingText = true;
+        editingOrigIndex = targetIdx;
+        selectedIndex = -1; // Keep shapes[editingOrigIndex] completely untouched during re-edit!
+        editingText = snapShp.text;
+        editAnchorX = cx + (ox * std::cos(rad) - oy * std::sin(rad));
+        editAnchorY = cy + (ox * std::sin(rad) + oy * std::cos(rad));
+        editAngle = snapShp.angle;
+        editScale = snapShp.scale;
+        currentColor = snapShp.color;
+        currentThickness = snapShp.thickness;
+        currentFontSize = snapShp.fontSize;
+        currentFontFamily = snapShp.fontFamily;
+        currentFontStyle = snapShp.fontStyle;
+        imeComposing = false;
+        imeComposition.clear();
+        imeCaretInComp = 0;
+
+        // Place caret right where the user double-clicked!
+        editingCaretIndex = HitTestEditingTextCaret(pt);
+        editingSelAnchor = editingCaretIndex;
+        ResetCaretBlink();
+
+        InvalidateRect(hWnd, nullptr, FALSE);
+        SyncCursorNow();
     }
 
     bool HandleSubToolbarClick(const SubToolbarLayout& sub, POINT pt) {
@@ -2063,11 +2663,15 @@ public:
             if (PtInRect(&sub.chipBrush, pt)) {
                 mosaicShapeMode = 0;
                 InvalidateRect(hWnd, nullptr, FALSE);
+                SyncCursorNow();
                 return true;
             }
             if (PtInRect(&sub.chipRect, pt)) {
                 mosaicShapeMode = 1;
+                showMosaicCursor = false;
+                circleOnBuffer = false;
                 InvalidateRect(hWnd, nullptr, FALSE);
+                SyncCursorNow();
                 return true;
             }
             if (PtInRect(&sub.chipPixel, pt) || PtInRect(&sub.chipBlur, pt)) {
@@ -2091,6 +2695,7 @@ public:
                 mosaicCursorPt = pt;
                 circleLastRect = MosaicCursorRect(pt);
                 circleOnBuffer = true;
+                SetCursor(nullptr);
                 InvalidateRect(hWnd, &draggingSliderStrip, FALSE);
                 InvalidateRect(hWnd, &circleLastRect, FALSE);
                 return true;
@@ -2115,27 +2720,28 @@ public:
 
         if (sub.kind == SubToolbarKind::Text) {
             auto applySize = [&](int delta) {
-                int cur = (!isEditingText && selS && selS->type == ShapeType::Text) ? selS->fontSize : currentFontSize;
+                int cur = (selS && selS->type == ShapeType::Text) ? selS->fontSize : currentFontSize;
                 int next = std::max(8, std::min(120, cur + delta));
                 currentFontSize = next;
-                if (!isEditingText && selS && selS->type == ShapeType::Text) {
+                if (selS && selS->type == ShapeType::Text) {
                     history.RecordBeforeChange(shapes);
                     selS->fontSize = next;
                     selS->origW = 0.0f;
                 }
+                if (isEditingText) ResetCaretBlink();
                 InvalidateRect(hWnd, nullptr, FALSE);
             };
             if (PtInRect(&sub.fontDecRect, pt)) { applySize(-2); return true; }
             if (PtInRect(&sub.fontIncRect, pt)) { applySize(+2); return true; }
             if (PtInRect(&sub.fontFamilyRect, pt)) {
-                std::wstring fam = (!isEditingText && selS && selS->type == ShapeType::Text) ? selS->fontFamily : currentFontFamily;
-                int sz = (!isEditingText && selS && selS->type == ShapeType::Text) ? selS->fontSize : currentFontSize;
-                int st = (!isEditingText && selS && selS->type == ShapeType::Text) ? selS->fontStyle : currentFontStyle;
+                std::wstring fam = (selS && selS->type == ShapeType::Text) ? selS->fontFamily : currentFontFamily;
+                int sz = (selS && selS->type == ShapeType::Text) ? selS->fontSize : currentFontSize;
+                int st = (selS && selS->type == ShapeType::Text) ? selS->fontStyle : currentFontStyle;
                 if (PromptForFont(hWnd, fam, sz, st)) {
                     currentFontFamily = fam;
                     currentFontSize = sz;
                     currentFontStyle = st;
-                    if (!isEditingText && selS && selS->type == ShapeType::Text) {
+                    if (selS && selS->type == ShapeType::Text) {
                         history.RecordBeforeChange(shapes);
                         selS->fontFamily = fam;
                         selS->fontSize = sz;
@@ -2145,11 +2751,12 @@ public:
                 }
                 SetForegroundWindow(hWnd);
                 SetFocus(hWnd);
+                if (isEditingText) ResetCaretBlink();
                 InvalidateRect(hWnd, nullptr, FALSE);
+                SyncCursorNow();
                 return true;
             }
         } else {
-            // Thickness / Step size buttons
             bool isHi = (annotationMode == AnnotationMode::Highlighter) || (selS && selS->type == ShapeType::Highlighter);
             bool isStep = (sub.kind == SubToolbarKind::StepBadge);
             int values[3] = { 2, 4, 8 };
@@ -2187,7 +2794,6 @@ public:
             }
         }
 
-        // Color swatches
         if (sub.hasColors) {
             const uint32_t* presets = GetPresetColors();
             for (int i = 0; i < 12; ++i) {
@@ -2211,19 +2817,22 @@ public:
                     }
                     SetForegroundWindow(hWnd);
                     SetFocus(hWnd);
+                    SyncCursorNow();
                 }
                 if (apply) {
                     currentColor = picked;
+                    // Note: SelectedShape() returns nullptr while isEditingText, so Esc remains 100% lossless!
                     if (selS) {
                         history.RecordBeforeChange(shapes);
                         selS->color = picked;
                     }
+                    if (isEditingText) ResetCaretBlink();
                 }
                 InvalidateRect(hWnd, nullptr, FALSE);
                 return true;
             }
         }
-        return true; // swallow click inside sub-toolbar chrome
+        return true;
     }
 
     void OnLButtonDown(POINT pt) {
@@ -2234,6 +2843,7 @@ public:
             isPossibleClick = g_config.IsWindowMode();
             SetCapture(hWnd);
             InvalidateRect(hWnd, nullptr, FALSE);
+            ApplyCursorForPoint(pt);
             return;
         }
 
@@ -2254,9 +2864,39 @@ public:
         if (PtInRect(&mainLayout.barBox, pt)) return;
         if (longPreviewActive) return;
 
+        // 1. Active inline text editor: interior -> place caret / drag-select; border -> drag-move!
+        if (isEditingText) {
+            EditTextHitZone z = HitTestEditingTextBox(pt);
+            if (z == EditTextHitZone::Interior) {
+                int idx = HitTestEditingTextCaret(pt);
+                bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                editingCaretIndex = idx;
+                if (!shift) editingSelAnchor = idx;
+                isSelectingEditText = true;
+                ResetCaretBlink();
+                SetCapture(hWnd);
+                InvalidateRect(hWnd, nullptr, FALSE);
+                ApplyCursorForPoint(pt);
+                return;
+            }
+            if (z == EditTextHitZone::Border) {
+                isDraggingEditingText = true;
+                editingDragOffsetX = static_cast<float>(pt.x) - editAnchorX;
+                editingDragOffsetY = static_cast<float>(pt.y) - editAnchorY;
+                SetCapture(hWnd);
+                ApplyCursorForPoint(pt);
+                return;
+            }
+            // Clicked OUTSIDE active text editor -> commit it cleanly and STOP (don't abruptly spawn a second empty box!)
+            CommitEditingText();
+            InvalidateRect(hWnd, nullptr, FALSE);
+            SyncCursorNow();
+            return;
+        }
+
         UINT dpi = ActiveUiDpi();
 
-        // Check selected text handles first (even if outside selection border slightly!)
+        // 2. Selected shape handles (text rotate/resize OR arrow endpoints / rect-circle-mosaic 4 corners)
         if (DrawingShape* selS = SelectedShape()) {
             if (selS->type == ShapeType::Text && !selS->text.empty() && selS->origW > 0.0f) {
                 float cx = (selS->start.x + selS->end.x) * 0.5f;
@@ -2265,9 +2905,10 @@ public:
                     preTransformSnapshot = shapes;
                     shapeMovedDuringDrag = false;
                     isRotatingText = true;
-                    initialMouseAngle = std::atan2(pt.y - cy, pt.x - cx) * 180.0f / 3.14159265f;
+                    initialMouseAngle = std::atan2(pt.y - cy, pt.x - cx) * 180.0f / kPi;
                     initialTextAngle = selS->angle;
                     SetCapture(hWnd);
+                    ApplyCursorForPoint(pt);
                     return;
                 }
                 int rh = HitTestTextResizeHandle(*selS, pt, dpi);
@@ -2275,13 +2916,14 @@ public:
                     preTransformSnapshot = shapes;
                     shapeMovedDuringDrag = false;
                     isResizingText = true;
+                    resizingTextCorner = rh;
 
                     float lxDrag = 0, lyDrag = 0, lxOpp = 0, lyOpp = 0;
                     if (rh == 0)      { lxDrag = -selS->origW * 0.5f; lyDrag = -selS->origH * 0.5f; lxOpp =  selS->origW * 0.5f; lyOpp =  selS->origH * 0.5f; }
                     else if (rh == 1) { lxDrag =  selS->origW * 0.5f; lyDrag = -selS->origH * 0.5f; lxOpp = -selS->origW * 0.5f; lyOpp =  selS->origH * 0.5f; }
                     else              { lxDrag = -selS->origW * 0.5f; lyDrag =  selS->origH * 0.5f; lxOpp =  selS->origW * 0.5f; lyOpp = -selS->origH * 0.5f; }
 
-                    float rad = selS->angle * 3.14159265f / 180.0f;
+                    float rad = selS->angle * kPi / 180.0f;
                     float c = std::cos(rad), s = std::sin(rad);
                     fixedOppositeX = cx + (lxOpp * selS->scale * c - lyOpp * selS->scale * s);
                     fixedOppositeY = cy + (lxOpp * selS->scale * s + lyOpp * selS->scale * c);
@@ -2296,26 +2938,32 @@ public:
                     }
                     diagonalLocalLength = std::hypot(lxDrag - lxOpp, lyDrag - lyOpp);
                     SetCapture(hWnd);
+                    ApplyCursorForPoint(pt);
+                    return;
+                }
+            } else {
+                int gh = HitTestGenericShapeHandle(*selS, pt, dpi);
+                if (gh >= 0) {
+                    preTransformSnapshot = shapes;
+                    shapeMovedDuringDrag = false;
+                    isResizingGenericShape = true;
+                    resizingGenericHandle = gh;
+                    genericOrigRect = RECT{
+                        std::min(selS->start.x, selS->end.x),
+                        std::min(selS->start.y, selS->end.y),
+                        std::max(selS->start.x, selS->end.x),
+                        std::max(selS->start.y, selS->end.y)
+                    };
+                    SetCapture(hWnd);
+                    ApplyCursorForPoint(pt);
                     return;
                 }
             }
         }
 
-        // Drag active editing text box if clicked inside it
-        if (isEditingText) {
-            float ew = 0, eh = 0;
-            if (IsPointInEditingText(pt, ew, eh)) {
-                isDraggingEditingText = true;
-                editingDragOffset = POINT{ pt.x - editTextPos.x, pt.y - editTextPos.y };
-                SetCapture(hWnd);
-                return;
-            }
-        }
-
-        // Inside selection area: draw new annotation OR select/drag existing annotation
+        // 3. Inside selection area
         if (PtInRect(&selection, pt)) {
             if (annotationMode == AnnotationMode::None) {
-                // Pointer mode: hit-test ANY existing shape to select and drag!
                 for (int i = static_cast<int>(shapes.size()) - 1; i >= 0; --i) {
                     if (HitTestShape(shapes[static_cast<size_t>(i)], pt)) {
                         selectedIndex = i;
@@ -2326,13 +2974,17 @@ public:
                         currentColor = shapes[static_cast<size_t>(i)].color;
                         SetCapture(hWnd);
                         InvalidateRect(hWnd, nullptr, FALSE);
+                        ApplyCursorForPoint(pt);
                         return;
                     }
                 }
-                // Clicked empty area inside selection in pointer mode -> deselect shape & allow moving selection
-                selectedIndex = -1;
+                if (selectedIndex >= 0) {
+                    selectedIndex = -1;
+                    InvalidateRect(hWnd, nullptr, FALSE);
+                    SyncCursorNow();
+                    return;
+                }
             } else if (annotationMode == AnnotationMode::Text) {
-                // Hit-test existing text shapes to select/move
                 for (int i = static_cast<int>(shapes.size()) - 1; i >= 0; --i) {
                     auto& shp = shapes[static_cast<size_t>(i)];
                     if (shp.type != ShapeType::Text || shp.text.empty()) continue;
@@ -2341,7 +2993,6 @@ public:
                         EnsureTextShapeMeasured(g, shp);
                     }
                     if (HitTestShape(shp, pt)) {
-                        CommitEditingText();
                         selectedIndex = i;
                         preTransformSnapshot = shapes;
                         shapeMovedDuringDrag = false;
@@ -2350,18 +3001,21 @@ public:
                         currentColor = shp.color;
                         SetCapture(hWnd);
                         InvalidateRect(hWnd, nullptr, FALSE);
+                        ApplyCursorForPoint(pt);
                         return;
                     }
                 }
-                // Clicked blank spot -> commit current text and start a new text box
-                CommitEditingText();
-                selectedIndex = -1;
+                // If a text shape was selected, first click on blank space deselects cleanly instead of forcing a new box
+                if (selectedIndex >= 0) {
+                    selectedIndex = -1;
+                    InvalidateRect(hWnd, nullptr, FALSE);
+                    SyncCursorNow();
+                    return;
+                }
                 BeginEditingNewText(pt);
                 InvalidateRect(hWnd, nullptr, FALSE);
                 return;
             } else if (annotationMode == AnnotationMode::Step) {
-                // Instant placement of auto-numbered step badge
-                CommitEditingText();
                 DrawingShape stepShp;
                 stepShp.type = ShapeType::Step;
                 stepShp.start = pt;
@@ -2375,8 +3029,6 @@ public:
                 InvalidateRect(hWnd, nullptr, FALSE);
                 return;
             } else {
-                // Begin drawing Rect / Circle / Arrow / Pencil / Highlighter / Mosaic
-                CommitEditingText();
                 selectedIndex = -1;
                 isDrawingShape = true;
                 tempShape = DrawingShape{};
@@ -2411,12 +3063,12 @@ public:
                     default: break;
                 }
                 SetCapture(hWnd);
+                ApplyCursorForPoint(pt);
                 return;
             }
         }
 
-        // Resize/Move selection handles OR click outside selection to re-select
-        CommitEditingText();
+        // 4. Selection handles OR outside selection
         selectedIndex = -1;
         ResizeHandle rh = HitTestSelectionHandle(pt);
         if (rh != ResizeHandle::None) {
@@ -2426,10 +3078,10 @@ public:
             dragStartRect = selection;
             SetCapture(hWnd);
             InvalidateRect(hWnd, nullptr, FALSE);
-        } else {
-            // Reset selection cleanly (respecting capture_mode and clearing undo history!)
+            ApplyCursorForPoint(pt);
+        } else if (shapes.empty()) {
+            // Only allow starting a brand-new selection when user hasn't drawn annotations yet!
             selectionDone = false;
-            shapes.clear();
             history.Clear();
             annotationMode = AnnotationMode::None;
             startPos = pt;
@@ -2438,6 +3090,11 @@ public:
             isPossibleClick = g_config.IsWindowMode();
             SetCapture(hWnd);
             InvalidateRect(hWnd, nullptr, FALSE);
+            ApplyCursorForPoint(pt);
+        } else {
+            // Protect user's annotations from accidental outside click!
+            InvalidateRect(hWnd, nullptr, FALSE);
+            SyncCursorNow();
         }
     }
 
@@ -2446,12 +3103,13 @@ public:
             bool wasQuality = (mosaicSliderDrag == 2);
             mosaicSliderDrag = 0;
             ReleaseCapture();
-            SaveConfig(); // persist mosaic_brush / mosaic_block!
+            SaveConfig();
             if (wasQuality && shapeMovedDuringDrag) {
                 history.RecordBeforeChange(preTransformSnapshot);
                 shapeMovedDuringDrag = false;
             }
             InvalidateRect(hWnd, nullptr, FALSE);
+            ApplyCursorForPoint(pt);
             return;
         }
         if (isRotatingText) {
@@ -2462,6 +3120,7 @@ public:
                 shapeMovedDuringDrag = false;
             }
             InvalidateRect(hWnd, nullptr, FALSE);
+            ApplyCursorForPoint(pt);
             return;
         }
         if (isResizingText) {
@@ -2472,12 +3131,32 @@ public:
                 shapeMovedDuringDrag = false;
             }
             InvalidateRect(hWnd, nullptr, FALSE);
+            ApplyCursorForPoint(pt);
+            return;
+        }
+        if (isResizingGenericShape) {
+            isResizingGenericShape = false;
+            resizingGenericHandle = -1;
+            ReleaseCapture();
+            if (shapeMovedDuringDrag) {
+                history.RecordBeforeChange(preTransformSnapshot);
+                shapeMovedDuringDrag = false;
+            }
+            InvalidateRect(hWnd, nullptr, FALSE);
+            ApplyCursorForPoint(pt);
+            return;
+        }
+        if (isSelectingEditText) {
+            isSelectingEditText = false;
+            ReleaseCapture();
+            ApplyCursorForPoint(pt);
             return;
         }
         if (isDraggingEditingText) {
             isDraggingEditingText = false;
             ReleaseCapture();
             InvalidateRect(hWnd, nullptr, FALSE);
+            ApplyCursorForPoint(pt);
             return;
         }
         if (isDraggingShape) {
@@ -2488,6 +3167,7 @@ public:
                 shapeMovedDuringDrag = false;
             }
             InvalidateRect(hWnd, nullptr, FALSE);
+            ApplyCursorForPoint(pt);
             return;
         }
         if (isDrawingShape) {
@@ -2507,6 +3187,7 @@ public:
                 shapes.push_back(std::move(tempShape));
             }
             InvalidateRect(hWnd, nullptr, FALSE);
+            ApplyCursorForPoint(pt);
             return;
         }
         if (isSelecting) {
@@ -2537,6 +3218,7 @@ public:
                 }
             }
             InvalidateRect(hWnd, nullptr, FALSE);
+            ApplyCursorForPoint(pt);
             return;
         }
         if (isResizing) {
@@ -2549,6 +3231,7 @@ public:
                 selectionDone = false;
             }
             InvalidateRect(hWnd, nullptr, FALSE);
+            ApplyCursorForPoint(pt);
         }
     }
 
@@ -2570,14 +3253,14 @@ public:
                         copiedHexFeedback = hexBuf;
                         copiedHexExpireTick = GetTickCount() + 1200;
                         SetTimer(hWnd, kTimerColorFeedback, 150, nullptr);
-                        InvalidateRect(hWnd, nullptr, FALSE);
+                        if (hasLastLoupeRect) InvalidateRect(hWnd, &lastLoupeRect, FALSE);
+                        else InvalidateRect(hWnd, nullptr, FALSE);
                     }
                 }
                 return;
             }
         }
 
-        // Round radius direct typing Backspace
         if (isHoveringRoundRadius) {
             if (vk == VK_BACK && !editingRoundRadiusStr.empty()) {
                 editingRoundRadiusStr.pop_back();
@@ -2592,81 +3275,107 @@ public:
             return;
         }
 
-        // Text inline editing keys
+        // Full-featured inline text editor keyboard handling
         if (isEditingText) {
             if (ctrl && vk == 'A') {
-                editingSelectAll = true;
+                editingSelAnchor = 0;
                 editingCaretIndex = static_cast<int>(editingText.size());
+                ResetCaretBlink();
                 InvalidateRect(hWnd, nullptr, FALSE);
                 return;
             }
             if (ctrl && vk == 'C') {
-                if (!editingText.empty()) CopyTextToClipboard(editingText);
+                int s = 0, e = 0;
+                GetTextSelectionRange(s, e);
+                std::wstring chunk = (e > s) ? editingText.substr(static_cast<size_t>(s), static_cast<size_t>(e - s)) : editingText;
+                if (!chunk.empty()) CopyTextToClipboard(chunk);
+                return;
+            }
+            if (ctrl && vk == 'X') {
+                int s = 0, e = 0;
+                GetTextSelectionRange(s, e);
+                if (e > s) {
+                    CopyTextToClipboard(editingText.substr(static_cast<size_t>(s), static_cast<size_t>(e - s)));
+                    ReplaceSelectedText(L"");
+                    InvalidateRect(hWnd, nullptr, FALSE);
+                }
                 return;
             }
             if (ctrl && vk == 'V') {
                 std::wstring pasted = ReadClipboardText(hWnd);
                 if (!pasted.empty()) {
-                    if (editingSelectAll) {
-                        editingText.clear();
-                        editingCaretIndex = 0;
-                        editingSelectAll = false;
-                    }
-                    editingText.insert(static_cast<size_t>(editingCaretIndex), pasted);
-                    editingCaretIndex += static_cast<int>(pasted.size());
+                    ReplaceSelectedText(pasted);
                     InvalidateRect(hWnd, nullptr, FALSE);
                 }
                 return;
             }
             if (vk == VK_BACK) {
-                if (editingSelectAll) {
-                    editingText.clear();
-                    editingCaretIndex = 0;
-                    editingSelectAll = false;
+                if (HasTextSelection()) {
+                    ReplaceSelectedText(L"");
                     InvalidateRect(hWnd, nullptr, FALSE);
                 } else if (DeletePrevCodePoint(editingText, editingCaretIndex)) {
+                    editingSelAnchor = editingCaretIndex;
+                    ResetCaretBlink();
                     InvalidateRect(hWnd, nullptr, FALSE);
                 }
             } else if (vk == VK_DELETE) {
-                if (editingSelectAll) {
-                    editingText.clear();
-                    editingCaretIndex = 0;
-                    editingSelectAll = false;
+                if (HasTextSelection()) {
+                    ReplaceSelectedText(L"");
                     InvalidateRect(hWnd, nullptr, FALSE);
                 } else if (DeleteNextCodePoint(editingText, editingCaretIndex)) {
+                    editingSelAnchor = editingCaretIndex;
+                    ResetCaretBlink();
                     InvalidateRect(hWnd, nullptr, FALSE);
                 }
             } else if (vk == VK_LEFT) {
-                editingSelectAll = false;
-                if (MoveCaretLeft(editingText, editingCaretIndex)) InvalidateRect(hWnd, nullptr, FALSE);
+                if (!shift && HasTextSelection()) {
+                    int s = 0, e = 0;
+                    GetTextSelectionRange(s, e);
+                    editingCaretIndex = editingSelAnchor = s;
+                } else {
+                    MoveCaretLeft(editingText, editingCaretIndex);
+                    if (!shift) editingSelAnchor = editingCaretIndex;
+                }
+                ResetCaretBlink();
+                InvalidateRect(hWnd, nullptr, FALSE);
             } else if (vk == VK_RIGHT) {
-                editingSelectAll = false;
-                if (MoveCaretRight(editingText, editingCaretIndex)) InvalidateRect(hWnd, nullptr, FALSE);
+                if (!shift && HasTextSelection()) {
+                    int s = 0, e = 0;
+                    GetTextSelectionRange(s, e);
+                    editingCaretIndex = editingSelAnchor = e;
+                } else {
+                    MoveCaretRight(editingText, editingCaretIndex);
+                    if (!shift) editingSelAnchor = editingCaretIndex;
+                }
+                ResetCaretBlink();
+                InvalidateRect(hWnd, nullptr, FALSE);
+            } else if (vk == VK_UP) {
+                MoveCaretVertical(-1, shift);
+                InvalidateRect(hWnd, nullptr, FALSE);
+            } else if (vk == VK_DOWN) {
+                MoveCaretVertical(+1, shift);
+                InvalidateRect(hWnd, nullptr, FALSE);
             } else if (vk == VK_HOME) {
-                editingSelectAll = false;
                 editingCaretIndex = 0;
+                if (!shift) editingSelAnchor = 0;
+                ResetCaretBlink();
                 InvalidateRect(hWnd, nullptr, FALSE);
             } else if (vk == VK_END) {
-                editingSelectAll = false;
                 editingCaretIndex = static_cast<int>(editingText.size());
+                if (!shift) editingSelAnchor = editingCaretIndex;
+                ResetCaretBlink();
                 InvalidateRect(hWnd, nullptr, FALSE);
             } else if (vk == VK_RETURN) {
                 if (shift) {
-                    if (editingSelectAll) {
-                        editingText.clear();
-                        editingCaretIndex = 0;
-                        editingSelectAll = false;
-                    }
-                    editingText.insert(static_cast<size_t>(editingCaretIndex), 1, L'\n');
-                    ++editingCaretIndex;
+                    ReplaceSelectedText(L"\n");
                 } else {
                     CommitEditingText();
                 }
                 InvalidateRect(hWnd, nullptr, FALSE);
             } else if (vk == VK_ESCAPE) {
-                // Safely cancels edit without deleting existing shape!
                 ResetEditingTextState();
                 InvalidateRect(hWnd, nullptr, FALSE);
+                SyncCursorNow();
             }
             return;
         }
@@ -2678,14 +3387,24 @@ public:
         if (ctrl && vk == 'S' && selectionDone) { DoSaveAs(); return; }
         if (ctrl && vk == 'C' && selectionDone) { DoConfirm(); return; }
         if (vk == VK_RETURN && selectionDone)   { DoConfirm(); return; }
-        if ((vk == 'T') && selectionDone)       { DoPin(); return; }
+        if (vk == 'T' && selectionDone)         { DoPin(); return; }
 
-        // Delete currently selected shape (with full Undo support!)
         if ((vk == VK_DELETE || vk == VK_BACK) && SelectedShape()) {
             history.RecordBeforeChange(shapes);
             shapes.erase(shapes.begin() + selectedIndex);
             selectedIndex = -1;
             InvalidateRect(hWnd, nullptr, FALSE);
+            SyncCursorNow();
+            return;
+        }
+
+        // Pointer mode shortcut (V or 0)
+        if (!ctrl && selectionDone && !longPreviewActive && (vk == 'V' || vk == '0')) {
+            annotationMode = AnnotationMode::None;
+            showMosaicCursor = false;
+            circleOnBuffer = false;
+            InvalidateRect(hWnd, nullptr, FALSE);
+            SyncCursorNow();
             return;
         }
 
@@ -2700,13 +3419,16 @@ public:
             return;
         }
 
-        // Arrow keys: 1px (or 10px with Ctrl) fine selection nudge; Shift + Arrow resizes selection
+        // Arrow keys: 1px (Ctrl: 10px) nudge selected shape OR selection box
         if (selectionDone && !longPreviewActive &&
             (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_UP || vk == VK_DOWN)) {
             int step = ctrl ? 10 : 1;
             int dx = (vk == VK_LEFT ? -step : (vk == VK_RIGHT ? step : 0));
             int dy = (vk == VK_UP   ? -step : (vk == VK_DOWN  ? step : 0));
-            if (shift) {
+            if (DrawingShape* selS = SelectedShape()) {
+                history.RecordBeforeChange(shapes);
+                TranslateShape(*selS, dx, dy);
+            } else if (shift) {
                 selection.right  = std::max(selection.left + kMinSelectionSize,
                                             std::min(static_cast<LONG>(screen.Width()), selection.right + dx));
                 selection.bottom = std::max(selection.top + kMinSelectionSize,
@@ -2743,13 +3465,7 @@ public:
             return;
         }
         if (isEditingText && ch >= 32 && ch != 127) {
-            if (editingSelectAll) {
-                editingText.clear();
-                editingCaretIndex = 0;
-                editingSelectAll = false;
-            }
-            editingText.insert(static_cast<size_t>(editingCaretIndex), 1, ch);
-            ++editingCaretIndex;
+            ReplaceSelectedText(std::wstring(1, ch));
             InvalidateRect(hWnd, nullptr, FALSE);
         }
     }
@@ -2762,6 +3478,13 @@ public:
             if (auto* selS = SelectedShape(); selS && selS->type == ShapeType::Rectangle) {
                 selS->roundRadius = next;
             }
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return;
+        }
+
+        if (isEditingText) {
+            currentFontSize = std::max(8, std::min(120, currentFontSize + (delta > 0 ? 2 : -2)));
+            ResetCaretBlink();
             InvalidateRect(hWnd, nullptr, FALSE);
             return;
         }
@@ -2784,7 +3507,6 @@ public:
             }
             InvalidateRect(hWnd, nullptr, FALSE);
         } else if (annotationMode == AnnotationMode::Mosaic && mosaicShapeMode == 0) {
-            // Wheel adjusts mosaic brush size live while hovering canvas!
             g_config.mosaic_brush = std::max(kMosaicBrushMin, std::min(kMosaicBrushMax, g_config.mosaic_brush + (delta > 0 ? 4 : -4)));
             SaveConfig();
             InvalidateRect(hWnd, nullptr, FALSE);
@@ -2878,6 +3600,7 @@ void StartOverlayCapture() {
     UpdateWindow(hOverlay);
     SetForegroundWindow(hOverlay);
     SetFocus(hOverlay);
+    g_overlaySession->SyncCursorNow();
 }
 
 } // namespace snap

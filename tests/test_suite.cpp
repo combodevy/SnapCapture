@@ -186,6 +186,26 @@ void TestShapesGeometryAndHistory() {
     EXPECT_TRUE(HitTestShape(stepShp, POINT{ 55, 55 }));
     EXPECT_TRUE(!HitTestShape(stepShp, POINT{ 90, 90 }));
 
+    // Generic shape handles (Arrow endpoints + Rectangle 4 corners) & rotated text resize cursor
+    DrawingShape arrShp;
+    arrShp.type = ShapeType::Arrow;
+    arrShp.start = POINT{ 20, 30 };
+    arrShp.end = POINT{ 150, 90 };
+    EXPECT_EQ(HitTestGenericShapeHandle(arrShp, POINT{ 22, 31 }, 96), 0);
+    EXPECT_EQ(HitTestGenericShapeHandle(arrShp, POINT{ 148, 89 }, 96), 1);
+    EXPECT_EQ(HitTestGenericShapeHandle(arrShp, POINT{ 80, 60 }, 96), -1);
+
+    EXPECT_EQ(HitTestGenericShapeHandle(rectShp, POINT{ 10, 10 }, 96), 0);
+    EXPECT_EQ(HitTestGenericShapeHandle(rectShp, POINT{ 210, 10 }, 96), 1);
+    EXPECT_EQ(HitTestGenericShapeHandle(rectShp, POINT{ 210, 210 }, 96), 2);
+    EXPECT_EQ(HitTestGenericShapeHandle(rectShp, POINT{ 10, 210 }, 96), 3);
+
+    EXPECT_TRUE(GetRotatedResizeCursor(0.0f, 0) == IDC_SIZENWSE);
+    EXPECT_TRUE(GetRotatedResizeCursor(0.0f, 1) == IDC_SIZENESW);
+    EXPECT_TRUE(GetRotatedResizeCursor(45.0f, 0) == IDC_SIZENS);
+    EXPECT_TRUE(GetRotatedResizeCursor(90.0f, 0) == IDC_SIZENESW);
+    EXPECT_TRUE(GetRotatedResizeCursor(135.0f, 0) == IDC_SIZEWE);
+
     // Full Undo/Redo including translate and delete
     std::vector<DrawingShape> shapes;
     ShapeHistory hist;
