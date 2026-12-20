@@ -6,10 +6,12 @@
 #include "core/font_cache.h"
 
 #include <gdiplus.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cwctype>
 
 namespace snap {
 
@@ -25,7 +27,7 @@ constexpr UINT WM_APP_FINISH = WM_APP + 11;
 constexpr UINT WM_APP_CANCEL = WM_APP + 12;
 constexpr UINT WM_APP_RESTART = WM_APP + 13;
 
-void ExcludeWindowFromCapture(HWND hWnd) {
+void SetWindowCaptureExclusion(HWND hWnd, bool exclude) {
     if (!hWnd) return;
     HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
     if (!hUser32) return;
@@ -33,7 +35,52 @@ void ExcludeWindowFromCapture(HWND hWnd) {
     FARPROC raw = GetProcAddress(hUser32, "SetWindowDisplayAffinity");
     PfnSetAff fn = nullptr;
     std::memcpy(&fn, &raw, sizeof(fn));
-    if (fn) fn(hWnd, WDA_EXCLUDEFROMCAPTURE);
+    if (fn) fn(hWnd, exclude ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
+}
+
+// Detect remote desktop / screen-streaming sessions (UU远程 GameViewer, ToDesk, Sunlogin, AnyDesk,
+// TeamViewer, Parsec, RustDesk, Sunshine, Windows RDP) where WDA_EXCLUDEFROMCAPTURE hides windows
+// from the user's own screen!
+bool IsRemoteOrStreamingDisplay() {
+    if (GetSystemMetrics(SM_REMOTESESSION) != 0) return true;
+
+    // Fast window-class check for active remote viewer overlays (e.g. NetEase UU Remote / GameViewer)
+    static const wchar_t* kRemoteClasses[] = {
+        L"GameViewerPrivacyMonitorWindowClass",
+        L"ToDesk_Session_Window",
+        L"SunloginClientWnd"
+    };
+    for (const wchar_t* cls : kRemoteClasses) {
+        if (FindWindowW(cls, nullptr) != nullptr) return true;
+    }
+
+    // Lightweight running process check for common remote control / streaming hosts
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+
+    static const wchar_t* kRemoteExes[] = {
+        L"gameviewer", L"uuyc", L"todesk", L"sunloginclient", L"oray",
+        L"anydesk", L"teamviewer", L"parsecd", L"rustdesk", L"sunshine",
+        L"steamlink", L"moonlight"
+    };
+
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            std::wstring name = pe.szExeFile;
+            for (wchar_t& c : name) c = static_cast<wchar_t>(std::towlower(static_cast<wint_t>(c)));
+            for (const wchar_t* kw : kRemoteExes) {
+                if (name.find(kw) != std::wstring::npos) {
+                    found = true;
+                    break;
+                }
+            }
+        } while (!found && Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
 }
 
 void DrawButtonBox(Gdiplus::Graphics& g, const RECT& r, Gdiplus::Color fill, Gdiplus::Color border,
@@ -263,7 +310,8 @@ void ScrollCaptureSession::CreateFrameOverlay() {
     int pillH = DpiScale(26, dpi_);
     RECT mon = GetMonitorRectForScreenRect(regionScreen_);
 
-    // Place pill above top edge if room exists, otherwise overlap top-inside (excluded from capture anyway)
+    // Place pill strictly OUTSIDE regionScreen_ (above top edge) when room exists;
+    // when flush with screen top, omit the in-frame pill (hPanel_ already shows full status) so zero pixels enter regionScreen_.
     int topExtra = (regionScreen_.top - pillH - pad >= mon.top) ? (pillH + pad) : pad;
     frameWindowRect_ = RECT{
         regionScreen_.left - pad,
@@ -285,7 +333,8 @@ void ScrollCaptureSession::CreateFrameOverlay() {
         nullptr, nullptr, g_app.hInstance, nullptr);
 
     if (!hFrame_) return;
-    ExcludeWindowFromCapture(hFrame_);
+    // Never set WDA_EXCLUDEFROMCAPTURE on hFrame_: border & pill stay strictly outside regionScreen_,
+    // so hFrame_ remains 100% visible on remote desktop / streaming sessions (GameViewer/ToDesk/RDP) too!
     UpdateFrameOverlayVisual();
     ShowWindow(hFrame_, SW_SHOWNOACTIVATE);
 }
@@ -366,37 +415,38 @@ void ScrollCaptureSession::UpdateFrameOverlayVisual() {
         Pen mainPen(frameCol, stroke);
         g.DrawRectangle(&mainPen, x1, y1, std::max(4.0f, x2 - x1), std::max(4.0f, y2 - y1));
 
-        // Compact status pill at top-left of frame
-        std::wstring pillText = std::wstring(stateLabel) + L"  " +
-                                std::to_wstring(stitcher_.Width()) + L" × " +
-                                std::to_wstring(stitcher_.TotalHeight()) + L"  |  Esc取消";
-        Font* f = FontCache::Instance().Get(L"Microsoft YaHei", DpiScaleF(11.5f, dpi_), FontStyleBold, UnitPixel);
-        RectF tb;
-        g.MeasureString(pillText.c_str(), -1, f, PointF(0, 0), &tb);
-        REAL pw = std::min(static_cast<REAL>(fw - 8), tb.Width + DpiScaleF(22.0f, dpi_));
+        // Compact status pill strictly ABOVE regionScreen_ when space exists (never overlaps captured pixels!)
         REAL ph = DpiScaleF(22.0f, dpi_);
-        REAL px = static_cast<REAL>(std::max(2, bx));
-        REAL py = (by >= static_cast<int>(ph) + 4) ? (by - ph - 3.0f) : (by + 4.0f);
+        if (by >= static_cast<int>(ph) + 4) {
+            std::wstring pillText = std::wstring(stateLabel) + L"  " +
+                                    std::to_wstring(stitcher_.Width()) + L" × " +
+                                    std::to_wstring(stitcher_.TotalHeight()) + L"  |  Esc取消";
+            Font* f = FontCache::Instance().Get(L"Microsoft YaHei", DpiScaleF(11.5f, dpi_), FontStyleBold, UnitPixel);
+            RectF tb;
+            g.MeasureString(pillText.c_str(), -1, f, PointF(0, 0), &tb);
+            REAL pw = std::min(static_cast<REAL>(fw - 8), tb.Width + DpiScaleF(22.0f, dpi_));
+            REAL px = static_cast<REAL>(std::max(2, bx));
+            REAL py = static_cast<REAL>(by) - ph - 3.0f;
 
-        SolidBrush pillBg(Color(225, 18, 20, 26));
-        FillRoundedRectangle(g, &pillBg, px, py, pw, ph, ph * 0.5f);
-        Pen pillRim(frameCol, 1.2f);
-        DrawRoundedRectangle(g, &pillRim, px, py, pw, ph, ph * 0.5f);
+            SolidBrush pillBg(Color(225, 18, 20, 26));
+            FillRoundedRectangle(g, &pillBg, px, py, pw, ph, ph * 0.5f);
+            Pen pillRim(frameCol, 1.2f);
+            DrawRoundedRectangle(g, &pillRim, px, py, pw, ph, ph * 0.5f);
 
-        // Status dot inside pill
-        REAL dotR = DpiScaleF(3.5f, dpi_);
-        SolidBrush dotBrush(frameCol);
-        g.FillEllipse(&dotBrush, px + DpiScaleF(8.0f, dpi_), py + ph * 0.5f - dotR, dotR * 2.0f, dotR * 2.0f);
+            REAL dotR = DpiScaleF(3.5f, dpi_);
+            SolidBrush dotBrush(frameCol);
+            g.FillEllipse(&dotBrush, px + DpiScaleF(8.0f, dpi_), py + ph * 0.5f - dotR, dotR * 2.0f, dotR * 2.0f);
 
-        StringFormat sf;
-        sf.SetAlignment(StringAlignmentNear);
-        sf.SetLineAlignment(StringAlignmentCenter);
-        sf.SetTrimming(StringTrimmingEllipsisCharacter);
-        sf.SetFormatFlags(StringFormatFlagsNoWrap);
-        SolidBrush fg(Color(255, 245, 246, 250));
-        g.DrawString(pillText.c_str(), -1, f,
-                     RectF(px + DpiScaleF(18.0f, dpi_), py, std::max(10.0f, pw - DpiScaleF(22.0f, dpi_)), ph),
-                     &sf, &fg);
+            StringFormat sf;
+            sf.SetAlignment(StringAlignmentNear);
+            sf.SetLineAlignment(StringAlignmentCenter);
+            sf.SetTrimming(StringTrimmingEllipsisCharacter);
+            sf.SetFormatFlags(StringFormatFlagsNoWrap);
+            SolidBrush fg(Color(255, 245, 246, 250));
+            g.DrawString(pillText.c_str(), -1, f,
+                         RectF(px + DpiScaleF(18.0f, dpi_), py, std::max(10.0f, pw - DpiScaleF(22.0f, dpi_)), ph),
+                         &sf, &fg);
+        }
     }
 
     POINT dstPos{ frameWindowRect_.left, frameWindowRect_.top };
@@ -514,6 +564,8 @@ bool ScrollCaptureSession::Start(const RECT& regionScreen,
         py = std::min(static_cast<int>(monRc.bottom) - panelH_ - margin, virtualScreenY + virtualScreenH - panelH_ - margin);
     }
 
+    remoteDisplayDetected_ = IsRemoteOrStreamingDisplay();
+    panelExcludedFromCapture_ = false;
     active_ = true;
     hPanel_ = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -530,7 +582,10 @@ bool ScrollCaptureSession::Start(const RECT& regionScreen,
         return false;
     }
 
-    ExcludeWindowFromCapture(hPanel_);
+    // Only exclude panel from capture when it physically overlaps regionScreen_ on a LOCAL monitor.
+    // On remote desktop / streaming sessions (e.g. GameViewer/UU远程/ToDesk/Sunlogin/RDP), NEVER apply
+    // WDA_EXCLUDEFROMCAPTURE — otherwise the panel becomes completely invisible to the user!
+    UpdatePanelDisplayAffinity();
     CreateFrameOverlay();
     InstallScopedEscHook();
 
@@ -538,6 +593,23 @@ bool ScrollCaptureSession::Start(const RECT& regionScreen,
     pollMs_ = 85;
     SetTimer(hPanel_, kTimerPoll, static_cast<UINT>(pollMs_), nullptr);
     return true;
+}
+
+void ScrollCaptureSession::UpdatePanelDisplayAffinity() {
+    if (!hPanel_ || !IsWindow(hPanel_)) return;
+    RECT panelRc{};
+    GetWindowRect(hPanel_, &panelRc);
+    RECT inter{};
+    bool overlaps = IntersectRect(&inter, &panelRc, &regionScreen_) != FALSE;
+    bool wantExclude = overlaps && !remoteDisplayDetected_;
+    if (wantExclude != panelExcludedFromCapture_) {
+        SetWindowCaptureExclusion(hPanel_, wantExclude);
+        panelExcludedFromCapture_ = wantExclude;
+    }
+    if (overlaps && remoteDisplayDetected_ && statusOverride_.empty()) {
+        statusOverride_ = L"远程桌面模式：可将面板拖至选区外侧避免遮挡";
+        statusOverrideExpireTick_ = GetTickCount() + 3200;
+    }
 }
 
 void ScrollCaptureSession::BringToFront() {
@@ -1133,6 +1205,7 @@ LRESULT ScrollCaptureSession::HandlePanelMessage(HWND hWnd, UINT msg, WPARAM wPa
             return 0;
         case WM_EXITSIZEMOVE:
             inModalMove_ = false;
+            UpdatePanelDisplayAffinity();
             return 0;
         case WM_TIMER:
             if (!active_ || closing_) return 0;

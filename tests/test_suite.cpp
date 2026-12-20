@@ -90,6 +90,10 @@ void TestJsonAndConfigRoundTrip() {
     EXPECT_EQ(clamped.round_radius, kRoundRadiusMax);
     EXPECT_EQ(clamped.mosaic_block, kMosaicBlockMin);
     EXPECT_EQ(clamped.mosaic_brush, kMosaicBrushMax);
+
+    // Default config path lives in Windows Roaming AppData\SnapCapture (never polluting user folders)
+    std::wstring defPath = GetDefaultConfigPath();
+    EXPECT_TRUE(defPath.find(L"SnapCapture\\config.json") != std::wstring::npos);
 }
 
 void TestHotkeyCompilation() {

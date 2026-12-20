@@ -106,7 +106,7 @@ SnapCapture/
 
 ## 配置文件 (config.json)
 
-配置文件自动保存在程序同级目录（原子写入，完整支持包含反斜杠、逗号、中文的路径）：
+配置文件默认保存在系统目录 `%APPDATA%\SnapCapture\config.json`（首次启动自动迁移旧版同级 `config.json`；若需绿色便携模式，可在程序旁放置空文件 `portable.flag`），采用原子写入，完整支持包含反斜杠、逗号、中文的路径：
 
 ```json
 {

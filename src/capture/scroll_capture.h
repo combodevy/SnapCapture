@@ -75,6 +75,7 @@ private:
     void CreateFrameOverlay();
     void DestroyFrameOverlay();
     void UpdateFrameOverlayVisual();
+    void UpdatePanelDisplayAffinity();
 
     void InstallScopedEscHook();
     void RemoveScopedEscHook();
@@ -119,6 +120,8 @@ private:
     bool paused_ = false;
     bool autoScrolling_ = false;
     bool autoArmed_ = false;
+    bool remoteDisplayDetected_ = false;
+    bool panelExcludedFromCapture_ = false;
     int autoStallTicks_ = 0;
     int autoMovedTicks_ = 0;
     POINT autoCursorExpected_{ 0, 0 };

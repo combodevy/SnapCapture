@@ -12,6 +12,7 @@
 #endif
 
 #include <windows.h>
+#include <shlobj.h>
 #include <shlwapi.h>
 
 #include <algorithm>
@@ -101,12 +102,37 @@ bool WriteUtf8FileAtomic(const std::wstring& path, const std::wstring& text) {
     return true;
 }
 
-} // namespace
-
-std::wstring GetDefaultConfigPath() {
+std::wstring GetLegacyExeConfigPath() {
     wchar_t exePath[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exePath, MAX_PATH);
     PathRemoveFileSpecW(exePath);
+    return std::wstring(exePath) + L"\\config.json";
+}
+
+bool FileExists(const std::wstring& path) {
+    DWORD attr = GetFileAttributesW(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+} // namespace
+
+std::wstring GetDefaultConfigPath() {
+    // Optional portable override if portable.flag is explicitly placed beside the executable
+    wchar_t exePath[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    PathRemoveFileSpecW(exePath);
+    std::wstring portableFlag = std::wstring(exePath) + L"\\portable.flag";
+    if (FileExists(portableFlag)) {
+        return std::wstring(exePath) + L"\\config.json";
+    }
+
+    // Standard Windows user config directory: %APPDATA%\SnapCapture\config.json
+    wchar_t appData[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, appData)) && appData[0]) {
+        std::wstring dir = std::wstring(appData) + L"\\SnapCapture";
+        SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+        return dir + L"\\config.json";
+    }
     return std::wstring(exePath) + L"\\config.json";
 }
 
@@ -218,6 +244,14 @@ bool LoadConfig(const std::wstring& path) {
     std::wstring resolved = path.empty() ? GetDefaultConfigPath() : path;
     std::wstring text;
     if (!ReadUtf8File(resolved, text)) {
+        // One-time seamless migration from legacy <exeDir>\config.json into %APPDATA%\SnapCapture\config.json
+        if (path.empty()) {
+            std::wstring legacy = GetLegacyExeConfigPath();
+            if (legacy != resolved && ReadUtf8File(legacy, text) && ParseConfigJson(text, g_config)) {
+                SaveConfig(resolved);
+                return true;
+            }
+        }
         SaveConfig(resolved);
         return false;
     }
@@ -229,6 +263,12 @@ bool LoadConfig(const std::wstring& path) {
 
 bool SaveConfig(const std::wstring& path) {
     std::wstring resolved = path.empty() ? GetDefaultConfigPath() : path;
+    // Ensure parent directory exists before writing
+    size_t slash = resolved.find_last_of(L"\\/");
+    if (slash != std::wstring::npos && slash > 0) {
+        std::wstring parent = resolved.substr(0, slash);
+        SHCreateDirectoryExW(nullptr, parent.c_str(), nullptr);
+    }
     std::wstring text = SerializeConfigJson(g_config);
     return WriteUtf8FileAtomic(resolved, text);
 }
