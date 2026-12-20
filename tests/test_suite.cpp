@@ -1,0 +1,393 @@
+#include "app.h"
+#include "annotation/mosaic.h"
+#include "annotation/shapes.h"
+#include "capture/scroll_stitcher.h"
+#include "core/config.h"
+#include "core/json_lite.h"
+#include "core/utf16_text.h"
+#include "system/hotkey.h"
+#include "ui/toolbar_layout.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
+
+using namespace snap;
+
+namespace snap {
+AppGlobals g_app{};
+}
+
+namespace {
+
+int g_failed = 0;
+
+#define EXPECT_TRUE(cond)                                                              \
+    do {                                                                               \
+        if (!(cond)) {                                                                 \
+            std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__                      \
+                      << " condition failed: " << #cond << "\n";                       \
+            ++g_failed;                                                                \
+        }                                                                              \
+    } while (0)
+
+#define EXPECT_EQ(a, b)                                                                \
+    do {                                                                               \
+        auto _va = (a);                                                                \
+        auto _vb = (b);                                                                \
+        if (!(_va == _vb)) {                                                           \
+            std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__                      \
+                      << " expected " << #a << " == " << #b << "\n";                   \
+            ++g_failed;                                                                \
+        }                                                                              \
+    } while (0)
+
+void TestJsonAndConfigRoundTrip() {
+    AppConfig cfg;
+    cfg.hotkey.type = L"mouse";
+    cfg.hotkey.keys = { L"ctrl", L"alt" };
+    cfg.hotkey.mouse_button = L"x2";
+    cfg.hotkey.suppress = true;
+    cfg.auto_start = true;
+    cfg.save_to_clipboard = false;
+    // Path containing backslashes, commas, spaces, quotes, and CJK characters
+    cfg.save_directory = L"C:\\Users\\Alice,Bob\\截图目录\\Sub \"1\"\\Out";
+    cfg.notification = true;
+    cfg.capture_mode = L"window";
+    cfg.round_radius = 14;
+    cfg.mosaic_block = 20;
+    cfg.mosaic_brush = 64;
+    cfg.mosaic_style = 1;
+    cfg.custom_colors[2] = 0xFF123456u;
+    cfg.dialog_colors[15] = 0x00ABCDEFu;
+
+    // 5 consecutive round-trips must preserve backslashes identically (no doubling!)
+    AppConfig cur = cfg;
+    for (int iter = 0; iter < 5; ++iter) {
+        std::wstring serialized = SerializeConfigJson(cur);
+        AppConfig parsed;
+        EXPECT_TRUE(ParseConfigJson(serialized, parsed));
+        EXPECT_TRUE(parsed.save_directory == cfg.save_directory);
+        EXPECT_TRUE(parsed.hotkey.type == L"mouse");
+        EXPECT_EQ(parsed.hotkey.keys.size(), static_cast<size_t>(2));
+        EXPECT_TRUE(parsed.hotkey.mouse_button == L"x2");
+        EXPECT_EQ(parsed.round_radius, 14);
+        EXPECT_EQ(parsed.mosaic_block, 20);
+        EXPECT_EQ(parsed.mosaic_brush, 64);
+        EXPECT_EQ(parsed.mosaic_style, 1);
+        EXPECT_EQ(parsed.custom_colors[2], 0xFF123456u);
+        EXPECT_EQ(parsed.dialog_colors[15], 0x00ABCDEFu);
+        cur = parsed;
+    }
+
+    // Clamp out-of-range values gracefully
+    AppConfig clamped;
+    EXPECT_TRUE(ParseConfigJson(L"{\"round_radius\": 999, \"mosaic_block\": 1, \"mosaic_brush\": 999}", clamped));
+    EXPECT_EQ(clamped.round_radius, kRoundRadiusMax);
+    EXPECT_EQ(clamped.mosaic_block, kMosaicBlockMin);
+    EXPECT_EQ(clamped.mosaic_brush, kMosaicBrushMax);
+}
+
+void TestHotkeyCompilation() {
+    HotkeyConfig kb;
+    kb.type = L"keyboard";
+    kb.keys = { L"ctrl", L"shift", L"a" };
+    kb.suppress = true;
+    CompiledHotkey ck = CompileHotkeyConfig(kb);
+    EXPECT_TRUE(ck.valid);
+    EXPECT_TRUE(!ck.isMouse);
+    EXPECT_EQ(ck.triggerVk, static_cast<DWORD>('A'));
+    EXPECT_EQ(ck.modMask, static_cast<uint8_t>(kModCtrl | kModShift));
+    EXPECT_TRUE(FormatHotkeyConfig(kb) == L"Ctrl + Shift + A");
+
+    HotkeyConfig ms;
+    ms.type = L"mouse";
+    ms.keys = { L"alt" };
+    ms.mouse_button = L"x1";
+    CompiledHotkey cm = CompileHotkeyConfig(ms);
+    EXPECT_TRUE(cm.valid);
+    EXPECT_TRUE(cm.isMouse);
+    EXPECT_EQ(cm.mouseButton, 1);
+    EXPECT_EQ(cm.modMask, kModAlt);
+    EXPECT_TRUE(FormatHotkeyConfig(ms) == L"Alt + Mouse4");
+
+    EXPECT_EQ(KeyNameToVk(VkToKeyName(VK_F9)), static_cast<DWORD>(VK_F9));
+    EXPECT_EQ(KeyNameToVk(VkToKeyName(VK_SNAPSHOT)), static_cast<DWORD>(VK_SNAPSHOT));
+}
+
+void TestUtf16SurrogateEditing() {
+    // "Hi😀!" where 😀 = U+1F600 = D83D DE00
+    std::wstring s;
+    s.push_back(L'H');
+    s.push_back(L'i');
+    s.push_back(static_cast<wchar_t>(0xD83D));
+    s.push_back(static_cast<wchar_t>(0xDE00));
+    s.push_back(L'!');
+
+    int caret = static_cast<int>(s.size()); // 5
+    EXPECT_TRUE(MoveCaretLeft(s, caret));
+    EXPECT_EQ(caret, 4); // before '!'
+    EXPECT_TRUE(MoveCaretLeft(s, caret));
+    EXPECT_EQ(caret, 2); // jumped full surrogate pair!
+    EXPECT_TRUE(MoveCaretRight(s, caret));
+    EXPECT_EQ(caret, 4); // jumped full surrogate pair forward!
+
+    // Backspace deletes full emoji pair cleanly
+    EXPECT_TRUE(DeletePrevCodePoint(s, caret));
+    EXPECT_EQ(caret, 2);
+    EXPECT_TRUE(s == L"Hi!");
+
+    // Re-insert emoji and test forward Delete
+    s.insert(2, 1, static_cast<wchar_t>(0xDE00));
+    s.insert(2, 1, static_cast<wchar_t>(0xD83D));
+    EXPECT_TRUE(DeleteNextCodePoint(s, caret));
+    EXPECT_EQ(caret, 2);
+    EXPECT_TRUE(s == L"Hi!");
+}
+
+void TestShapesGeometryAndHistory() {
+    // Shift constraint: rectangle -> square
+    POINT sq = ApplyShiftConstraint(ShapeType::Rectangle, POINT{ 100, 100 }, POINT{ 180, 130 });
+    EXPECT_EQ(sq.x, 180);
+    EXPECT_EQ(sq.y, 180);
+
+    // Shift constraint: arrow near horizontal -> exact horizontal
+    POINT arr = ApplyShiftConstraint(ShapeType::Arrow, POINT{ 100, 100 }, POINT{ 200, 108 });
+    EXPECT_EQ(arr.y, 100);
+    EXPECT_TRUE(arr.x > 195);
+
+    // Hit test rectangle border vs interior hole
+    DrawingShape rectShp;
+    rectShp.type = ShapeType::Rectangle;
+    rectShp.start = POINT{ 10, 10 };
+    rectShp.end = POINT{ 210, 210 };
+    rectShp.thickness = 4;
+    EXPECT_TRUE(HitTestShape(rectShp, POINT{ 10, 100 }));   // left edge
+    EXPECT_TRUE(!HitTestShape(rectShp, POINT{ 110, 110 })); // hollow center
+
+    // Hit test circle edge vs center
+    DrawingShape circShp;
+    circShp.type = ShapeType::Circle;
+    circShp.start = POINT{ 0, 0 };
+    circShp.end = POINT{ 200, 200 };
+    circShp.thickness = 4;
+    EXPECT_TRUE(HitTestShape(circShp, POINT{ 200, 100 }));
+    EXPECT_TRUE(!HitTestShape(circShp, POINT{ 100, 100 }));
+
+    // Hit test step badge
+    DrawingShape stepShp;
+    stepShp.type = ShapeType::Step;
+    stepShp.start = POINT{ 50, 50 };
+    stepShp.thickness = 28;
+    stepShp.stepNumber = 1;
+    EXPECT_TRUE(HitTestShape(stepShp, POINT{ 55, 55 }));
+    EXPECT_TRUE(!HitTestShape(stepShp, POINT{ 90, 90 }));
+
+    // Full Undo/Redo including translate and delete
+    std::vector<DrawingShape> shapes;
+    ShapeHistory hist;
+
+    hist.RecordBeforeChange(shapes);
+    shapes.push_back(rectShp);
+    EXPECT_EQ(NextStepNumber(shapes), 1);
+
+    hist.RecordBeforeChange(shapes);
+    shapes.push_back(stepShp);
+    EXPECT_EQ(NextStepNumber(shapes), 2);
+
+    // Move step badge
+    hist.RecordBeforeChange(shapes);
+    TranslateShape(shapes[1], 30, 40);
+    EXPECT_EQ(shapes[1].start.x, 80);
+
+    // Delete step badge
+    hist.RecordBeforeChange(shapes);
+    shapes.erase(shapes.begin() + 1);
+    EXPECT_EQ(shapes.size(), static_cast<size_t>(1));
+
+    // Undo delete -> step badge restored at moved position!
+    EXPECT_TRUE(hist.Undo(shapes));
+    EXPECT_EQ(shapes.size(), static_cast<size_t>(2));
+    EXPECT_EQ(shapes[1].start.x, 80);
+
+    // Undo move -> restored to (50, 50)
+    EXPECT_TRUE(hist.Undo(shapes));
+    EXPECT_EQ(shapes[1].start.x, 50);
+
+    // Redo move & delete
+    EXPECT_TRUE(hist.Redo(shapes));
+    EXPECT_EQ(shapes[1].start.x, 80);
+    EXPECT_TRUE(hist.Redo(shapes));
+    EXPECT_EQ(shapes.size(), static_cast<size_t>(1));
+}
+
+void TestMosaicFilters() {
+    // 16x16 image: top-left 8x8 half 0, half 200 -> block average should be 100
+    constexpr int W = 16, H = 16;
+    std::vector<uint8_t> src(W * H * 4, 0);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            uint8_t val = (x < 4 && y < 8) ? 0 : ((x < 8 && y < 8) ? 200 : 60);
+            uint8_t* p = &src[(y * W + x) * 4];
+            p[0] = val; p[1] = val; p[2] = val; p[3] = 255;
+        }
+    }
+    std::vector<uint8_t> dst(W * H * 4, 0);
+    PixelateBgra(src.data(), W * 4, W, H, 8, dst.data(), W * 4);
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            const uint8_t* p = &dst[(y * W + x) * 4];
+            EXPECT_EQ(p[0], 100);
+            EXPECT_EQ(p[3], 255);
+        }
+    }
+
+    // BoxBlur3Pass preserves constant solid color identically (no dark border artifact)
+    std::vector<uint8_t> flat(32 * 32 * 4, 0);
+    for (size_t i = 0; i < 32 * 32; ++i) {
+        flat[i * 4 + 0] = 42;
+        flat[i * 4 + 1] = 128;
+        flat[i * 4 + 2] = 210;
+        flat[i * 4 + 3] = 255;
+    }
+    std::vector<uint8_t> blurred(32 * 32 * 4, 0);
+    BoxBlurBgra3Pass(flat.data(), 32 * 4, 32, 32, 6, blurred.data(), 32 * 4);
+    for (size_t i = 0; i < 32 * 32; ++i) {
+        EXPECT_EQ(blurred[i * 4 + 0], 42);
+        EXPECT_EQ(blurred[i * 4 + 1], 128);
+        EXPECT_EQ(blurred[i * 4 + 2], 210);
+        EXPECT_EQ(blurred[i * 4 + 3], 255);
+    }
+}
+
+void TestScrollStitcherSynthetic() {
+    // Generate a 240 x 1100 synthetic document with unique non-repeating visual rows
+    constexpr int W = 240;
+    constexpr int DocH = 1100;
+    constexpr int ViewH = 300;
+
+    std::vector<uint8_t> doc(static_cast<size_t>(W) * DocH * 4, 255);
+    for (int y = 0; y < DocH; ++y) {
+        uint32_t rowSeed = static_cast<uint32_t>(y * 2654435761u) ^ 0x9E3779B9u;
+        for (int x = 0; x < W; ++x) {
+            uint8_t* p = &doc[(static_cast<size_t>(y) * W + static_cast<size_t>(x)) * 4];
+            uint32_t h = rowSeed ^ static_cast<uint32_t>(x * 2246822519u);
+            h ^= (h >> 13);
+            h *= 1274126177u;
+            // Create structured "text line" bands with high contrast
+            bool band = ((y % 18) < 10) && (x >= 20 && x < W - 20);
+            if (band) {
+                p[0] = static_cast<uint8_t>(30 + ((h >> 0) & 0xBF));
+                p[1] = static_cast<uint8_t>(30 + ((h >> 8) & 0xBF));
+                p[2] = static_cast<uint8_t>(30 + ((h >> 16) & 0xBF));
+            } else {
+                p[0] = 248; p[1] = 248; p[2] = 248;
+            }
+            p[3] = 255;
+        }
+    }
+
+    auto makeViewport = [&](int scrollY, int noiseDelta) {
+        std::vector<uint8_t> frame(static_cast<size_t>(W) * ViewH * 4);
+        for (int y = 0; y < ViewH; ++y) {
+            const uint8_t* srcRow = &doc[(static_cast<size_t>(scrollY + y) * W) * 4];
+            uint8_t* dstRow = &frame[(static_cast<size_t>(y) * W) * 4];
+            for (int x = 0; x < W; ++x) {
+                for (int c = 0; c < 3; ++c) {
+                    int v = static_cast<int>(srcRow[x * 4 + c]) + (((x + y) & 1) ? noiseDelta : 0);
+                    dstRow[x * 4 + c] = static_cast<uint8_t>(std::max(0, std::min(255, v)));
+                }
+                dstRow[x * 4 + 3] = 255;
+            }
+            // Simulate a moving scrollbar on the rightmost 12px
+            for (int x = W - 12; x < W; ++x) {
+                dstRow[x * 4 + 0] = static_cast<uint8_t>((scrollY + y) & 0xFF);
+                dstRow[x * 4 + 1] = 100;
+                dstRow[x * 4 + 2] = 100;
+            }
+        }
+        return frame;
+    };
+
+    ScrollStitcher stitcher;
+    auto f0 = makeViewport(0, 0);
+    EXPECT_TRUE(stitcher.Init(W, ViewH, f0.data(), W * 4));
+    EXPECT_EQ(stitcher.TotalHeight(), ViewH);
+
+    // Scroll down in varied steps (including +/-1 subpixel noise)
+    int scrollPositions[] = { 65, 140, 260, 385, 520, 660, 800 };
+    for (int sy : scrollPositions) {
+        auto frame = makeViewport(sy, 1);
+        auto step = stitcher.FeedFrame(frame.data(), W * 4);
+        EXPECT_TRUE(step.appended);
+    }
+    EXPECT_EQ(stitcher.TotalHeight(), DocH);
+
+    // Scroll back UP -> must NEVER duplicate content or grow height!
+    auto fUp1 = makeViewport(500, 0);
+    auto upStep1 = stitcher.FeedFrame(fUp1.data(), W * 4);
+    EXPECT_TRUE(!upStep1.appended);
+    EXPECT_EQ(stitcher.TotalHeight(), DocH);
+
+    auto fUp2 = makeViewport(200, 0);
+    auto upStep2 = stitcher.FeedFrame(fUp2.data(), W * 4);
+    EXPECT_TRUE(!upStep2.appended);
+    EXPECT_EQ(stitcher.TotalHeight(), DocH);
+
+    // Consume output buffer and verify pixel accuracy in interior region
+    std::vector<uint8_t> outBgra;
+    int outW = 0, outH = 0;
+    EXPECT_TRUE(stitcher.ConsumeIntoBuffer(outBgra, outW, outH));
+    EXPECT_EQ(outW, W);
+    EXPECT_EQ(outH, DocH);
+
+    int maxDiff = 0;
+    int cmpH = std::min(outH, DocH);
+    for (int y = 0; y < cmpH; ++y) {
+        for (int x = 24; x < W - 24; ++x) {
+            const uint8_t* ref = &doc[(static_cast<size_t>(y) * W + static_cast<size_t>(x)) * 4];
+            const uint8_t* got = &outBgra[(static_cast<size_t>(y) * W + static_cast<size_t>(x)) * 4];
+            for (int c = 0; c < 3; ++c) {
+                int d = std::abs(static_cast<int>(ref[c]) - static_cast<int>(got[c]));
+                if (d > maxDiff) maxDiff = d;
+            }
+        }
+    }
+    EXPECT_TRUE(maxDiff <= 1);
+}
+
+void TestToolbarLayoutGeometry() {
+    RECT sel{ 100, 100, 900, 600 };
+    RECT mon{ 0, 0, 1920, 1080 };
+    ToolbarLayout main100 = ComputeToolbarLayout(sel, mon, 96, false, true, true, false);
+    ToolbarLayout main150 = ComputeToolbarLayout(sel, mon, 144, false, true, true, false);
+    EXPECT_EQ(main100.buttons.size(), static_cast<size_t>(15));
+    EXPECT_TRUE((main150.barBox.right - main150.barBox.left) > (main100.barBox.right - main100.barBox.left));
+
+    SubToolbarLayout sub = ComputeSubToolbarLayout(main100, SubToolbarKind::Mosaic, 0);
+    EXPECT_EQ(sub.kind, SubToolbarKind::Mosaic);
+    EXPECT_EQ(SliderValueFromX(sub.brushSliderTrack.left, sub.brushSliderTrack, kMosaicBrushMin, kMosaicBrushMax), kMosaicBrushMin);
+    EXPECT_EQ(SliderValueFromX(sub.brushSliderTrack.right, sub.brushSliderTrack, kMosaicBrushMin, kMosaicBrushMax), kMosaicBrushMax);
+}
+
+} // namespace
+
+int main() {
+    TestJsonAndConfigRoundTrip();
+    TestHotkeyCompilation();
+    TestUtf16SurrogateEditing();
+    TestShapesGeometryAndHistory();
+    TestMosaicFilters();
+    TestScrollStitcherSynthetic();
+    TestToolbarLayoutGeometry();
+
+    if (g_failed == 0) {
+        std::cout << "[PASS] All SnapCapture unit tests passed!\n";
+        return 0;
+    }
+    std::cerr << "[FAIL] " << g_failed << " assertion(s) failed.\n";
+    return 1;
+}

@@ -1,7 +1,8 @@
 #Requires -Version 5.1
 <#
-    SnapCapture build script.
-    Compiles main.cpp into a single, statically linked Windows executable.
+    SnapCapture build & test script.
+    Compiles modular C++17 sources under src/ into a single statically linked Windows executable,
+    and optionally builds and runs the native unit test suite under tests/.
 #>
 
 [CmdletBinding()]
@@ -12,6 +13,8 @@ param(
     [string]$Architecture = 'x64',
 
     [switch]$Strip,
+
+    [switch]$Test,
 
     [switch]$Run
 )
@@ -24,14 +27,14 @@ function Write-Err   { param([string]$Message) Write-Host "[fail ] $Message" -Fo
 
 Write-Host ''
 Write-Host '==========================================' -ForegroundColor Cyan
-Write-Host '  SnapCapture Build Script' -ForegroundColor Cyan
+Write-Host '  SnapCapture Build Script (C++17)' -ForegroundColor Cyan
 Write-Host '==========================================' -ForegroundColor Cyan
 Write-Host ''
 
 $gxx = Get-Command g++ -ErrorAction SilentlyContinue
 if (-not $gxx) {
     Write-Err 'g++.exe was not found in PATH.'
-    Write-Host '       Install MinGW-w64 and make sure its bin directory is on PATH.' -ForegroundColor Yellow
+    Write-Host '       Install MinGW-w64 (GCC 11+) and make sure its bin directory is on PATH.' -ForegroundColor Yellow
     exit 1
 }
 
@@ -43,22 +46,77 @@ $projectRoot = $PSScriptRoot
 Push-Location $projectRoot
 
 try {
-    $source = Join-Path $projectRoot 'main.cpp'
-    if (-not (Test-Path -LiteralPath $source)) {
-        Write-Err "Source file not found: $source"
-        exit 1
+    $appSources = @(
+        'src/main.cpp',
+        'src/core/json_lite.cpp',
+        'src/core/config.cpp',
+        'src/core/dpi.cpp',
+        'src/annotation/shapes.cpp',
+        'src/annotation/mosaic.cpp',
+        'src/annotation/renderer.cpp',
+        'src/capture/screen_capture.cpp',
+        'src/capture/clipboard_io.cpp',
+        'src/capture/scroll_stitcher.cpp',
+        'src/capture/scroll_capture.cpp',
+        'src/system/hotkey.cpp',
+        'src/system/tray.cpp',
+        'src/ui/toolbar_layout.cpp',
+        'src/ui/pin_window.cpp',
+        'src/ui/settings_window.cpp',
+        'src/ui/overlay_window.cpp'
+    )
+
+    foreach ($src in $appSources) {
+        if (-not (Test-Path -LiteralPath $src)) {
+            Write-Err "Missing source file: $src"
+            exit 1
+        }
     }
 
-    $compileArgs = @('-std=c++11', '-O3', '-mwindows', '-static')
-    if ($Architecture -eq 'x86') { $compileArgs += '-m32' }
-    if ($Strip)                  { $compileArgs += '-s'  }
+    $commonFlags = @('-std=c++17', '-O3', '-Wall', '-Wextra', '-Werror', '-Isrc', '-static')
+    if ($Architecture -eq 'x86') { $commonFlags += '-m32' }
 
-    $compileArgs += $source
-    $compileArgs += @('-o', $OutputName)
-    $compileArgs += @(
+    $libs = @(
         '-lgdi32', '-lgdiplus', '-lshlwapi', '-luser32',
         '-lshell32', '-lole32', '-lcomdlg32', '-ldwmapi', '-limm32'
     )
+
+    if ($Test) {
+        $testBin = 'SnapCaptureTests.exe'
+        $testSources = @(
+            'tests/test_suite.cpp',
+            'src/core/json_lite.cpp',
+            'src/core/config.cpp',
+            'src/core/dpi.cpp',
+            'src/annotation/shapes.cpp',
+            'src/annotation/mosaic.cpp',
+            'src/capture/scroll_stitcher.cpp',
+            'src/system/hotkey.cpp',
+            'src/ui/toolbar_layout.cpp'
+        )
+        $testArgs = $commonFlags + $testSources + @('-o', $testBin) + $libs
+        Write-Step "Compiling unit tests ($testBin) ..."
+        & g++ @testArgs
+        if ($LASTEXITCODE -ne 0) {
+            Write-Err "Unit test compilation failed with exit code $LASTEXITCODE."
+            exit $LASTEXITCODE
+        }
+        Write-Step "Running unit tests ..."
+        & ".\$testBin"
+        $testCode = $LASTEXITCODE
+        Remove-Item -LiteralPath $testBin -ErrorAction SilentlyContinue
+        if ($testCode -ne 0) {
+            Write-Err "Unit tests failed with exit code $testCode."
+            exit $testCode
+        }
+        Write-Ok 'All unit tests passed.'
+    }
+
+    $compileArgs = $commonFlags + @('-mwindows')
+    if ($Strip) { $compileArgs += '-s' }
+    $compileArgs += $appSources
+    $compileArgs += @('-o', $OutputName)
+    $compileArgs += $libs
 
     Write-Step "Compiling $OutputName ..."
     & g++ @compileArgs

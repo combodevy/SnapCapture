@@ -11,7 +11,7 @@ on:
 
 jobs:
   build:
-    name: Compile on Windows (MinGW-w64)
+    name: Build & Test on Windows (MinGW-w64)
     runs-on: windows-latest
 
     defaults:
@@ -33,9 +33,30 @@ jobs:
       - name: Show compiler version
         run: g++ --version
 
-      - name: Compile
+      - name: Build and run unit tests
         run: |
-          g++ -std=c++11 -O3 -mwindows -static main.cpp \
+          g++ -std=c++17 -O3 -Wall -Wextra -Werror -Isrc -static \
+            tests/test_suite.cpp \
+            src/core/json_lite.cpp src/core/config.cpp src/core/dpi.cpp \
+            src/annotation/shapes.cpp src/annotation/mosaic.cpp \
+            src/capture/scroll_stitcher.cpp src/system/hotkey.cpp \
+            src/ui/toolbar_layout.cpp \
+            -lgdi32 -lgdiplus -lshlwapi -luser32 -lshell32 -lole32 -lcomdlg32 -ldwmapi -limm32 \
+            -o SnapCaptureTests.exe
+          ./SnapCaptureTests.exe
+          rm -f SnapCaptureTests.exe
+
+      - name: Compile application
+        run: |
+          g++ -std=c++17 -O3 -Wall -Wextra -Werror -mwindows -Isrc -static -s \
+            src/main.cpp \
+            src/core/json_lite.cpp src/core/config.cpp src/core/dpi.cpp \
+            src/annotation/shapes.cpp src/annotation/mosaic.cpp src/annotation/renderer.cpp \
+            src/capture/screen_capture.cpp src/capture/clipboard_io.cpp \
+            src/capture/scroll_stitcher.cpp src/capture/scroll_capture.cpp \
+            src/system/hotkey.cpp src/system/tray.cpp \
+            src/ui/toolbar_layout.cpp src/ui/pin_window.cpp \
+            src/ui/settings_window.cpp src/ui/overlay_window.cpp \
             -lgdi32 -lgdiplus -lshlwapi -luser32 -lshell32 -lole32 -lcomdlg32 -ldwmapi -limm32 \
             -o CaptureTool.exe
 

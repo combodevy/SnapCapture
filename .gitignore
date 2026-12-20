@@ -6,5 +6,7 @@
 
 # Build output
 *.exe
+*.o
+.build/
 dist/
 artifact/
