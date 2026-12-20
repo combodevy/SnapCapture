@@ -564,6 +564,8 @@ void TestScrollStitcherSidebarAndClearTypeJitter() {
     }
     int expectedH = HeaderH + BodyDocH + FooterH;
     EXPECT_TRUE(std::abs(st.TotalHeight() - expectedH) <= 2);
+    EXPECT_TRUE(st.HasStaticSidebars());
+    EXPECT_TRUE(st.CropLeft() >= 240 && st.CropLeft() <= 290);
 }
 
 void TestScrollStitcherFloatingChatOverlay() {
@@ -611,23 +613,27 @@ void TestScrollStitcherFloatingChatOverlay() {
                 uint8_t* dst = &fr[(static_cast<size_t>(y) * W + static_cast<size_t>(LeftW + x)) * 4];
                 dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = 255;
             }
-            // Fixed right pane
+            // Fixed right pane with static text/button bars (simulates editor tab "Preview is not available")
             for (int x = W - RightW; x < W; ++x) {
                 uint8_t* p = &fr[(static_cast<size_t>(y) * W + static_cast<size_t>(x)) * 4];
-                p[0] = 22; p[1] = 22; p[2] = 26; p[3] = 255;
+                bool uiBar = ((y >= 220 && y <= 238) || (y >= 262 && y <= 278) || (y >= 302 && y <= 326)) &&
+                             (x >= W - RightW + 40 && x < W - 40);
+                p[0] = uiBar ? 88 : 22;
+                p[1] = uiBar ? 92 : 22;
+                p[2] = uiBar ? 104 : 26;
+                p[3] = 255;
             }
         }
-        // Floating circular ↓ button (x=580..620, y=708..744) separated by 16px transparent gap above input box
+        // Low-contrast dark translucent floating circular ↓ button (x=580..620, y=708..744)
         for (int y = 708; y <= 744; ++y) {
             for (int x = 580; x <= 620; ++x) {
                 int dx = x - 600, dy = y - 726;
                 if (dx * dx + dy * dy <= 18 * 18) {
                     uint8_t* p = &fr[(static_cast<size_t>(y) * W + static_cast<size_t>(x)) * 4];
-                    bool ring = (dx * dx + dy * dy >= 16 * 16);
                     bool arrow = (std::abs(dx) <= 1 && dy >= -7 && dy <= 7) || (dy >= 2 && dy <= 7 && std::abs(dx) <= 8 - dy);
-                    p[0] = (ring || arrow) ? 235 : 58;
-                    p[1] = (ring || arrow) ? 238 : 62;
-                    p[2] = (ring || arrow) ? 245 : 70;
+                    p[0] = arrow ? 115 : 42;
+                    p[1] = arrow ? 120 : 45;
+                    p[2] = arrow ? 130 : 52;
                     p[3] = 255;
                 }
             }
@@ -662,18 +668,29 @@ void TestScrollStitcherFloatingChatOverlay() {
         EXPECT_TRUE(res.status == ScrollStitcher::StepStatus::Stitched);
     }
     EXPECT_TRUE(std::abs(st.TotalHeight() - BodyDocH) <= 2);
+    EXPECT_TRUE(st.HasStaticSidebars());
+    EXPECT_TRUE(st.CropLeft() >= 210 && st.CropLeft() <= 270);
+    EXPECT_TRUE(st.CropRight() >= 960 && st.CropRight() <= 1025);
+
+    const int cLeft = st.CropLeft();
+    const int pLeft = st.PadLeft();
+    const int expectedOutW = st.OutputWidth();
 
     std::vector<uint8_t> out;
     int outW = 0, outH = 0;
     EXPECT_TRUE(st.ConsumeIntoBuffer(out, outW, outH));
-    EXPECT_EQ(outW, W);
+    EXPECT_EQ(outW, expectedOutW);
+    EXPECT_TRUE(outW < W - 300);
 
-    // Verify middle column (x=580..620) between y=200 and outH-220 has ZERO baked ↓ button or frosted input box
+    // Verify middle column (corresponding to original x=580..620) between y=200 and outH-220
+    // has ZERO baked low-contrast ↓ button or frosted input box
     int badPixels = 0;
     for (int y = 200; y < outH - 220; ++y) {
-        for (int x = 580; x <= 620; ++x) {
-            const uint8_t* got = &out[(static_cast<size_t>(y) * W + static_cast<size_t>(x)) * 4];
-            const uint8_t* ref = &doc[(static_cast<size_t>(y) * MidW + static_cast<size_t>(x - LeftW)) * 4];
+        for (int origX = 580; origX <= 620; ++origX) {
+            int outX = (origX - cLeft) + pLeft;
+            if (outX < 0 || outX >= outW) continue;
+            const uint8_t* got = &out[(static_cast<size_t>(y) * outW + static_cast<size_t>(outX)) * 4];
+            const uint8_t* ref = &doc[(static_cast<size_t>(y) * MidW + static_cast<size_t>(origX - LeftW)) * 4];
             int d = std::abs(static_cast<int>(got[0]) - static_cast<int>(ref[0])) +
                     std::abs(static_cast<int>(got[1]) - static_cast<int>(ref[1])) +
                     std::abs(static_cast<int>(got[2]) - static_cast<int>(ref[2]));

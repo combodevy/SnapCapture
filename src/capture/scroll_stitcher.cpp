@@ -32,6 +32,18 @@ void ScrollStitcher::Reset() {
     curFrame_.sigs.clear();
     lastSeenGrid_.clear();
     prevValid_ = false;
+    colScrollVotes_.clear();
+    colStaticVotes_.clear();
+    colMovesNoted_ = 0;
+    cropLeft_ = 0;
+    cropRight_ = 0;
+    padLeft_ = 0;
+    padRight_ = 0;
+    padB_ = 24;
+    padG_ = 24;
+    padR_ = 28;
+    hasStaticSidebars_ = false;
+    cropStaticSides_ = true;
 }
 
 void ScrollStitcher::UpdateLastSeenGrid(const uint8_t* frameBgra, int stride) {
@@ -662,8 +674,185 @@ bool ScrollStitcher::Init(int width, int height, const uint8_t* firstFrameBgra, 
         return false;
     }
     prevValid_ = true;
+    colScrollVotes_.assign(static_cast<size_t>(width_), 0);
+    colStaticVotes_.assign(static_cast<size_t>(width_), 0);
+    colMovesNoted_ = 0;
+    cropLeft_ = 0;
+    cropRight_ = width_;
+    padLeft_ = 0;
+    padRight_ = 0;
+    hasStaticSidebars_ = false;
     UpdateLastSeenGrid(firstFrameBgra, stride);
     return true;
+}
+
+void ScrollStitcher::UpdateStaticSideColumns(int added, int ignoreTop, int ignoreBottom) {
+    if (!prevValid_ || prevFrame_.pixels.empty() || curFrame_.pixels.empty()) return;
+    if (added < 8 || width_ <= 0 || viewportH_ <= 0) return;
+    if (colScrollVotes_.size() != static_cast<size_t>(width_) ||
+        colStaticVotes_.size() != static_cast<size_t>(width_)) {
+        return;
+    }
+
+    const int h = viewportH_;
+    const int yStart = std::max(0, ignoreTop);
+    const int yEnd = h - 1 - std::max(0, ignoreBottom) - added;
+    if (yEnd - yStart + 1 < 16) return;
+
+    const size_t rowBytes = static_cast<size_t>(width_) * 4;
+    auto maxChDiff = [](const uint8_t* a, const uint8_t* b) -> int {
+        int d0 = std::abs(static_cast<int>(a[0]) - static_cast<int>(b[0]));
+        int d1 = std::abs(static_cast<int>(a[1]) - static_cast<int>(b[1]));
+        int d2 = std::abs(static_cast<int>(a[2]) - static_cast<int>(b[2]));
+        return std::max(d0, std::max(d1, d2));
+    };
+
+    // Keep only rows that closely follow the scroll (filters sticky bands / transient highlights)
+    const int stepY = std::max(1, (yEnd - yStart + 1) / 64);
+    const int stepCheckX = std::max(1, width_ / 200);
+    std::vector<int> pageRows;
+    pageRows.reserve(68);
+    for (int y = yStart; y <= yEnd; y += stepY) {
+        const uint8_t* curRow = curFrame_.pixels.data() + static_cast<size_t>(y) * rowBytes;
+        const uint8_t* prevShiftedRow = prevFrame_.pixels.data() + static_cast<size_t>(y + added) * rowBytes;
+        int bad = 0;
+        int total = 0;
+        for (int x = 0; x < width_; x += stepCheckX) {
+            ++total;
+            if (maxChDiff(curRow + static_cast<size_t>(x) * 4, prevShiftedRow + static_cast<size_t>(x) * 4) > 8) {
+                ++bad;
+            }
+        }
+        if (total > 0 && bad * 2 < total) {
+            pageRows.push_back(y);
+        }
+    }
+    if (pageRows.size() < 10) return;
+
+    // Vote per column: scrolling vs static (adapted from esauvisky/emingle _note_columns)
+    const float invRows = 1.0f / static_cast<float>(pageRows.size());
+    for (int x = 0; x < width_; ++x) {
+        const size_t xOff = static_cast<size_t>(x) * 4;
+        int inPlaceDiffs = 0;
+        int scrollDiffs = 0;
+        for (int y : pageRows) {
+            const uint8_t* pCur = curFrame_.pixels.data() + static_cast<size_t>(y) * rowBytes + xOff;
+            const uint8_t* pPrevSame = prevFrame_.pixels.data() + static_cast<size_t>(y) * rowBytes + xOff;
+            const uint8_t* pPrevShift = prevFrame_.pixels.data() + static_cast<size_t>(y + added) * rowBytes + xOff;
+            if (maxChDiff(pCur, pPrevSame) > 12) ++inPlaceDiffs;
+            if (maxChDiff(pCur, pPrevShift) > 12) ++scrollDiffs;
+        }
+        float inPlaceFrac = static_cast<float>(inPlaceDiffs) * invRows;
+        float scrollFrac = static_cast<float>(scrollDiffs) * invRows;
+        if (inPlaceFrac >= 0.02f && scrollFrac < inPlaceFrac * 0.28f) {
+            ++colScrollVotes_[static_cast<size_t>(x)];
+        }
+        if (scrollFrac >= 0.02f && inPlaceFrac < scrollFrac * 0.28f) {
+            ++colStaticVotes_[static_cast<size_t>(x)];
+        }
+    }
+    ++colMovesNoted_;
+
+    int firstScrollX = -1;
+    int lastScrollX = -1;
+    for (int x = 0; x < width_; ++x) {
+        if (colScrollVotes_[static_cast<size_t>(x)] > colStaticVotes_[static_cast<size_t>(x)]) {
+            if (firstScrollX < 0) firstScrollX = x;
+            lastScrollX = x;
+        }
+    }
+    if (firstScrollX < 0 || lastScrollX - firstScrollX < std::max(64, width_ / 6)) return;
+
+    const int minStaticVotes = std::max(2, colMovesNoted_ / 2);
+    std::vector<uint8_t> isStatic(static_cast<size_t>(width_), 0);
+    std::vector<uint8_t> isBlank(static_cast<size_t>(width_), 0);
+    int leftStaticCnt = 0;
+    int rightStaticCnt = 0;
+    for (int x = 0; x < width_; ++x) {
+        size_t idx = static_cast<size_t>(x);
+        if (colStaticVotes_[idx] >= minStaticVotes && colScrollVotes_[idx] == 0) {
+            isStatic[idx] = 1;
+            if (x < firstScrollX) ++leftStaticCnt;
+            else if (x > lastScrollX) ++rightStaticCnt;
+        } else if (colScrollVotes_[idx] == 0) {
+            isBlank[idx] = 1;
+        }
+    }
+
+    const bool hasLeftStatic = (leftStaticCnt >= 16 && firstScrollX >= 32);
+    const bool hasRightStatic = (rightStaticCnt >= 16 && (width_ - 1 - lastScrollX) >= 32);
+    if (!hasLeftStatic && !hasRightStatic) {
+        hasStaticSidebars_ = false;
+        cropLeft_ = 0;
+        cropRight_ = width_;
+        padLeft_ = 0;
+        padRight_ = 0;
+        return;
+    }
+
+    // Estimate scrolling pane background color via 256-bin channel medians
+    uint32_t histB[256]{};
+    uint32_t histG[256]{};
+    uint32_t histR[256]{};
+    uint32_t sampleCnt = 0;
+    for (int y : pageRows) {
+        const uint8_t* row = curFrame_.pixels.data() + static_cast<size_t>(y) * rowBytes;
+        for (int x = firstScrollX; x <= lastScrollX; x += 4) {
+            const uint8_t* p = row + static_cast<size_t>(x) * 4;
+            ++histB[p[0]];
+            ++histG[p[1]];
+            ++histR[p[2]];
+            ++sampleCnt;
+        }
+    }
+    auto findMedian = [sampleCnt](const uint32_t hist[256]) -> uint8_t {
+        uint32_t target = (sampleCnt + 1) / 2;
+        uint32_t acc = 0;
+        for (int v = 0; v < 256; ++v) {
+            acc += hist[v];
+            if (acc >= target) return static_cast<uint8_t>(v);
+        }
+        return 0;
+    };
+    const uint8_t bg[3] = { findMedian(histB), findMedian(histG), findMedian(histR) };
+
+    std::vector<uint8_t> likePage(static_cast<size_t>(width_), 0);
+    const int minLike = static_cast<int>((pageRows.size() * 7 + 9) / 10);
+    for (int x = 0; x < width_; ++x) {
+        const size_t xOff = static_cast<size_t>(x) * 4;
+        int matches = 0;
+        for (int y : pageRows) {
+            const uint8_t* p = curFrame_.pixels.data() + static_cast<size_t>(y) * rowBytes + xOff;
+            if (maxChDiff(p, bg) <= 6) ++matches;
+        }
+        if (matches >= minLike) likePage[static_cast<size_t>(x)] = 1;
+    }
+
+    int left = 0;
+    if (hasLeftStatic) {
+        left = firstScrollX;
+        while (left > 0 && isBlank[static_cast<size_t>(left - 1)] && likePage[static_cast<size_t>(left - 1)]) {
+            --left;
+        }
+    }
+    int right = width_;
+    if (hasRightStatic) {
+        right = lastScrollX + 1;
+        while (right < width_ && isBlank[static_cast<size_t>(right)] && likePage[static_cast<size_t>(right)]) {
+            ++right;
+        }
+    }
+
+    if (right - left < std::max(120, width_ / 4)) return;
+
+    cropLeft_ = left;
+    cropRight_ = right;
+    hasStaticSidebars_ = (left > 0 || right < width_);
+    padLeft_ = (left > 0) ? std::max(0, 16 - (firstScrollX - left)) : 0;
+    padRight_ = (right < width_) ? std::max(0, 16 - (right - 1 - lastScrollX)) : 0;
+    padB_ = bg[0];
+    padG_ = bg[1];
+    padR_ = bg[2];
 }
 
 const uint8_t* ScrollStitcher::CanvasRowPtr(int y) const {
@@ -852,7 +1041,15 @@ ScrollStitcher::StepResult ScrollStitcher::FeedFrame(const uint8_t* frameBgra, i
 
     if (prim.valid && prim.shiftDown >= 1) {
         int added = prim.shiftDown;
-        int seamTrim = ComputeBottomSeamTrim(!usePrev, added, ignoreBottom, ignoreTop, activeMask, activeBins);
+        // Snow Shot half-viewport repaint band: always overwrite at least max(dynH/2, dynH/4 + added)
+        // from the newer frame so low-contrast translucent floating overlays & ↓ buttons never bake in.
+        const int dynH = std::max(1, h - ignoreTop);
+        const int wantBand = std::max(dynH / 2, dynH / 4 + added);
+        const int maxBand = std::min(dynH, totalH_ - 16 + added);
+        const int snowTrim = std::max(0, std::min(wantBand, maxBand) - added);
+        const int maxAllowedTrim = std::max(0, std::min(h - ignoreTop - added, totalH_ - 16));
+        int baseTrim = std::min(maxAllowedTrim, std::max(ignoreBottom, snowTrim));
+        int seamTrim = ComputeBottomSeamTrim(!usePrev, added, baseTrim, ignoreTop, activeMask, activeBins);
         int srcY0 = h - seamTrim - added;
         int appendCount = added + seamTrim;
         if (srcY0 >= 0 && srcY0 + appendCount <= h) {
@@ -908,7 +1105,13 @@ ScrollStitcher::StepResult ScrollStitcher::FeedFrame(const uint8_t* frameBgra, i
             if (rel.isStationary) detectedStationary = true;
             if (rel.valid && rel.shiftDown >= 1) {
                 int added = rel.shiftDown;
-                int seamTrim = ComputeBottomSeamTrim(true, added, t, ignoreTop, activeMask, activeBins);
+                const int dynH = std::max(1, h - ignoreTop);
+                const int wantBand = std::max(dynH / 2, dynH / 4 + added);
+                const int maxBand = std::min(dynH, totalH_ - 16 + added);
+                const int snowTrim = std::max(0, std::min(wantBand, maxBand) - added);
+                const int maxAllowedTrim = std::max(0, std::min(h - ignoreTop - added, totalH_ - 16));
+                int baseTrim = std::min(maxAllowedTrim, std::max(t, snowTrim));
+                int seamTrim = ComputeBottomSeamTrim(true, added, baseTrim, ignoreTop, activeMask, activeBins);
                 int srcY0 = h - seamTrim - added;
                 int appendCount = added + seamTrim;
                 if (srcY0 >= 0 && srcY0 + appendCount <= h) {
@@ -967,6 +1170,9 @@ ScrollStitcher::StepResult ScrollStitcher::FeedFrame(const uint8_t* frameBgra, i
 
     // Only replace prevFrame_ when stitched so relay recovery stays anchored on failure!
     if (res.appended) {
+        if (res.addedRows >= 8) {
+            UpdateStaticSideColumns(res.addedRows, ignoreTop, ignoreBottom);
+        }
         std::swap(prevFrame_.pixels, curFrame_.pixels);
         std::swap(prevFrame_.sigs, curFrame_.sigs);
         prevValid_ = true;
@@ -988,9 +1194,11 @@ ScrollStitcher::StepResult ScrollStitcher::FeedFrame(const uint8_t* frameBgra, i
 
 bool ScrollStitcher::ConsumeIntoBuffer(std::vector<uint8_t>& outBgra, int& outW, int& outH) {
     if (width_ <= 0 || totalH_ <= 0 || strips_.empty()) return false;
-    outW = width_;
+    const int outWidth = OutputWidth();
+    if (outWidth <= 0) return false;
+    outW = outWidth;
     outH = totalH_;
-    const size_t rowBytes = static_cast<size_t>(width_) * 4;
+    const size_t rowBytes = static_cast<size_t>(outWidth) * 4;
     try {
         outBgra.resize(rowBytes * static_cast<size_t>(totalH_));
     } catch (...) {
@@ -1006,9 +1214,20 @@ bool ScrollStitcher::ConsumeIntoBuffer(std::vector<uint8_t>& outBgra, int& outW,
 
 bool ScrollStitcher::ConsumeIntoDib(uint8_t* dstBgra, int dstStride, int expectedW, int expectedH) {
     if (!dstBgra || width_ <= 0 || totalH_ <= 0 || strips_.empty()) return false;
-    if (expectedW != width_ || expectedH != totalH_ || dstStride < width_ * 4) return false;
+    const int cLeft = CropLeft();
+    const int cRight = CropRight();
+    const int cW = cRight - cLeft;
+    const int pLeft = PadLeft();
+    const int pRight = PadRight();
+    const int outWidth = cW + pLeft + pRight;
+    if (cW <= 0 || outWidth <= 0) return false;
+    if (expectedW != outWidth || expectedH != totalH_ || dstStride < outWidth * 4) return false;
 
-    const size_t rowBytes = static_cast<size_t>(width_) * 4;
+    const size_t srcRowBytes = static_cast<size_t>(width_) * 4;
+    const size_t copyBytes = static_cast<size_t>(cW) * 4;
+    const size_t srcXOff = static_cast<size_t>(cLeft) * 4;
+    const size_t dstXOff = static_cast<size_t>(pLeft) * 4;
+
     int y = 0;
     for (size_t i = 0; i < strips_.size(); ++i) {
         int rows = stripHeights_[i];
@@ -1016,10 +1235,18 @@ bool ScrollStitcher::ConsumeIntoDib(uint8_t* dstBgra, int dstStride, int expecte
             const uint8_t* src = strips_[i].data();
             for (int r = 0; r < rows; ++r) {
                 uint8_t* dstRow = dstBgra + static_cast<size_t>(y + r) * static_cast<size_t>(dstStride);
-                const uint8_t* srcRow = src + static_cast<size_t>(r) * rowBytes;
-                std::memcpy(dstRow, srcRow, rowBytes);
-                for (int x = 0; x < width_; ++x) {
+                const uint8_t* srcRow = src + static_cast<size_t>(r) * srcRowBytes + srcXOff;
+                for (int px = 0; px < pLeft; ++px) {
+                    uint8_t* d = dstRow + static_cast<size_t>(px) * 4;
+                    d[0] = padB_; d[1] = padG_; d[2] = padR_; d[3] = 255;
+                }
+                std::memcpy(dstRow + dstXOff, srcRow, copyBytes);
+                for (int x = pLeft; x < pLeft + cW; ++x) {
                     dstRow[static_cast<size_t>(x) * 4 + 3] = 255;
+                }
+                for (int px = 0; px < pRight; ++px) {
+                    uint8_t* d = dstRow + static_cast<size_t>(pLeft + cW + px) * 4;
+                    d[0] = padB_; d[1] = padG_; d[2] = padR_; d[3] = 255;
                 }
             }
             y += rows;

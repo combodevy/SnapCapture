@@ -61,6 +61,15 @@ public:
     int TooFastCount() const { return tooFastCount_; }
     int StitchedFrames() const { return stitchedFrames_; }
 
+    void SetCropStaticSides(bool enabled) { cropStaticSides_ = enabled; }
+    bool CropStaticSides() const { return cropStaticSides_; }
+    bool HasStaticSidebars() const { return hasStaticSidebars_; }
+    int CropLeft() const { return (cropStaticSides_ && hasStaticSidebars_) ? cropLeft_ : 0; }
+    int CropRight() const { return (cropStaticSides_ && hasStaticSidebars_) ? cropRight_ : width_; }
+    int PadLeft() const { return (cropStaticSides_ && hasStaticSidebars_) ? padLeft_ : 0; }
+    int PadRight() const { return (cropStaticSides_ && hasStaticSidebars_) ? padRight_ : 0; }
+    int OutputWidth() const { return (CropRight() - CropLeft()) + PadLeft() + PadRight(); }
+
     size_t StripCount() const { return strips_.size(); }
     const uint8_t* StripPixels(size_t idx) const { return strips_[idx].data(); }
     int StripFilledRows(size_t idx) const { return stripHeights_[idx]; }
@@ -106,6 +115,21 @@ private:
     FrameBuf curFrame_; // reused across FeedFrame() calls (zero per-frame heap allocation)
     std::vector<uint8_t> lastSeenGrid_; // sampled RGB grid of the latest seen frame for fast static-frame bypass
     bool prevValid_ = false;
+
+    std::vector<int> colScrollVotes_;
+    std::vector<int> colStaticVotes_;
+    int colMovesNoted_ = 0;
+    int cropLeft_ = 0;
+    int cropRight_ = 0;
+    int padLeft_ = 0;
+    int padRight_ = 0;
+    uint8_t padB_ = 24;
+    uint8_t padG_ = 24;
+    uint8_t padR_ = 28;
+    bool hasStaticSidebars_ = false;
+    bool cropStaticSides_ = true;
+
+    void UpdateStaticSideColumns(int added, int ignoreTop, int ignoreBottom);
 
     void UpdateLastSeenGrid(const uint8_t* frameBgra, int stride);
     bool IsFrameStaticFast(const uint8_t* frameBgra, int stride) const;

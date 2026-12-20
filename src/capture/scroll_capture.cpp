@@ -133,6 +133,14 @@ RECT ScrollCaptureSession::ViewModePillRect() const {
     return RECT{ pv.right - pw - m, pv.top + m, pv.right - m, pv.top + m + ph };
 }
 
+RECT ScrollCaptureSession::SideCropPillRect() const {
+    if (!stitcher_.HasStaticSidebars()) return RECT{ 0, 0, 0, 0 };
+    RECT vm = ViewModePillRect();
+    int pw = DpiScale(54, dpi_);
+    int gap = DpiScale(5, dpi_);
+    return RECT{ vm.left - gap - pw, vm.top, vm.left - gap, vm.bottom };
+}
+
 RECT ScrollCaptureSession::AutoScrollButtonRect() const {
     int pad = DpiScale(12, dpi_);
     int gap = DpiScale(6, dpi_);
@@ -180,6 +188,10 @@ RECT ScrollCaptureSession::DoneButtonRect() const {
 ScrollCaptureSession::BtnId ScrollCaptureSession::HitTestButton(POINT pt) const {
     RECT r;
     r = ViewModePillRect();    if (PtInRect(&r, pt)) return BtnId::ViewMode;
+    if (stitcher_.HasStaticSidebars()) {
+        r = SideCropPillRect();
+        if (PtInRect(&r, pt)) return BtnId::SideCrop;
+    }
     r = DoneButtonRect();      if (PtInRect(&r, pt)) return BtnId::Done;
     r = CancelButtonRect();    if (PtInRect(&r, pt)) return BtnId::Cancel;
     r = AutoScrollButtonRect();if (PtInRect(&r, pt)) return BtnId::AutoScroll;
@@ -193,7 +205,7 @@ float ScrollCaptureSession::ComputePreviewScale(int pvW, int pvH) const {
         return 1.0f;
     }
     int innerW = std::max(1, pvW - DpiScale(10, dpi_)); // leave slim margin for scrollbar
-    float fitW = std::min(1.0f, static_cast<float>(innerW) / static_cast<float>(stitcher_.Width()));
+    float fitW = std::min(1.0f, static_cast<float>(innerW) / static_cast<float>(std::max(1, stitcher_.OutputWidth())));
     if (!previewFitAll_) {
         return fitW;
     }
@@ -544,7 +556,7 @@ void ScrollCaptureSession::UpdateFrameOverlayVisual() {
         REAL ph = DpiScaleF(22.0f, dpi_);
         if (by >= static_cast<int>(ph) + 4) {
             std::wstring pillText = std::wstring(stateLabel) + L"  " +
-                                    std::to_wstring(stitcher_.Width()) + L" × " +
+                                    std::to_wstring(stitcher_.OutputWidth()) + L" × " +
                                     std::to_wstring(stitcher_.TotalHeight()) + L"  |  Esc取消";
             Font* f = FontCache::Instance().Get(L"Microsoft YaHei", DpiScaleF(11.5f, dpi_), FontStyleBold, UnitPixel);
             RectF tb;
@@ -988,7 +1000,7 @@ void ScrollCaptureSession::Finish() {
     ReleasePanelBuffer();
 
     // Zero-extra-copy output directly into a single 32bpp top-down DIBSection!
-    int finalW = stitcher_.Width();
+    int finalW = stitcher_.OutputWidth();
     int finalH = stitcher_.TotalHeight();
     HBITMAP finalBmp = nullptr;
     if (finalW > 0 && finalH > 0 && stitcher_.StripCount() > 0) {
@@ -1114,7 +1126,7 @@ void ScrollCaptureSession::PaintPanel(HWND hWnd, HDC hdc) {
         // Live dimension badge (W x H px)
         Font* statFont = FontCache::Instance().Get(L"Segoe UI", DpiScaleF(12.5f, dpi_), FontStyleBold, UnitPixel);
         SolidBrush accentBrush(Color(255, 0, 186, 255));
-        std::wstring stat = std::to_wstring(stitcher_.Width()) + L" × " + std::to_wstring(stitcher_.TotalHeight()) + L" px";
+        std::wstring stat = std::to_wstring(stitcher_.OutputWidth()) + L" × " + std::to_wstring(stitcher_.TotalHeight()) + L" px";
         StringFormat sfR;
         sfR.SetAlignment(StringAlignmentFar);
         sfR.SetLineAlignment(StringAlignmentCenter);
@@ -1207,7 +1219,15 @@ void ScrollCaptureSession::PaintPanel(HWND hWnd, HDC hdc) {
 
     // 2. Fast GDI StretchDIBits ONLY for visible strips intersecting preview well!
     if (stitcher_.TotalHeight() > 0 && stitcher_.StripCount() > 0 && scale > 0.0f && pvW > 4 && pvH > 4) {
-        int dispW = std::max(1, static_cast<int>(std::lround(stitcher_.Width() * scale)));
+        const int cropL = stitcher_.CropLeft();
+        const int cropR = stitcher_.CropRight();
+        const int cropW = std::max(1, cropR - cropL);
+        const int padL = stitcher_.PadLeft();
+        const int outW = std::max(1, stitcher_.OutputWidth());
+
+        int dispW = std::max(1, static_cast<int>(std::lround(outW * scale)));
+        int dispCropXOff = static_cast<int>(std::lround(padL * scale));
+        int dispCropW = std::max(1, static_cast<int>(std::lround(cropW * scale)));
         int totalDispH = std::max(1, static_cast<int>(std::lround(stitcher_.TotalHeight() * scale)));
         int maxScroll = MaxPreviewScrollY(pvW, pvH, scale);
         int scrollBarReserve = (maxScroll > 0) ? DpiScale(8, dpi_) : 0;
@@ -1239,8 +1259,8 @@ void ScrollCaptureSession::PaintPanel(HWND hWnd, HDC hdc) {
                     bmi.bmiHeader.biBitCount = 32;
                     bmi.bmiHeader.biCompression = BI_RGB;
 
-                    StretchDIBits(memDC_, dispX, dstY, dispW, dstH,
-                                  0, 0, stitcher_.Width(), rows,
+                    StretchDIBits(memDC_, dispX + dispCropXOff, dstY, dispCropW, dstH,
+                                  cropL, 0, cropW, rows,
                                   pixels, &bmi, DIB_RGB_COLORS, SRCCOPY);
                 }
             }
@@ -1278,6 +1298,18 @@ void ScrollCaptureSession::PaintPanel(HWND hWnd, HDC hdc) {
         DrawButtonBox(g, pill, pillFill, Color(190, 90, 96, 112),
                       previewFitAll_ ? L"全览模式" : L"跟随底部",
                       pillFont, Color(240, 235, 240, 250), dpi_);
+
+        if (stitcher_.HasStaticSidebars()) {
+            RECT cropPill = SideCropPillRect();
+            bool active = stitcher_.CropStaticSides();
+            Color cropFill = active
+                ? ((hoveredBtn_ == BtnId::SideCrop) ? Color(240, 0, 152, 224) : Color(215, 0, 126, 194))
+                : ((hoveredBtn_ == BtnId::SideCrop) ? Color(235, 42, 46, 58) : Color(195, 20, 22, 28));
+            Color cropBorder = active ? Color(230, 100, 212, 255) : Color(190, 90, 96, 112);
+            DrawButtonBox(g, cropPill, cropFill, cropBorder,
+                          active ? L"去侧栏" : L"全宽",
+                          pillFont, Color(245, 245, 250, 255), dpi_);
+        }
     }
 
     BitBlt(hdc, 0, 0, w, h, memDC_, 0, 0, SRCCOPY);
@@ -1418,6 +1450,14 @@ LRESULT ScrollCaptureSession::HandlePanelMessage(HWND hWnd, UINT msg, WPARAM wPa
                 case BtnId::Restart:
                     PostMessageW(hWnd, WM_APP_RESTART, 0, 0);
                     return 0;
+                case BtnId::SideCrop: {
+                    stitcher_.SetCropStaticSides(!stitcher_.CropStaticSides());
+                    RECT pv = PreviewAreaRect();
+                    ClampPreviewScroll(pv.right - pv.left, pv.bottom - pv.top);
+                    UpdateFrameOverlayVisual();
+                    InvalidateRect(hWnd, nullptr, FALSE);
+                    return 0;
+                }
                 case BtnId::ViewMode: {
                     previewFitAll_ = !previewFitAll_;
                     previewFollowTail_ = true;

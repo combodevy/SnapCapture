@@ -54,6 +54,7 @@ private:
         AutoScroll,
         Pause,
         Restart,
+        SideCrop,
         ViewMode,
         Cancel,
         Done
@@ -89,6 +90,7 @@ private:
 
     RECT HeaderRect() const;
     RECT PreviewAreaRect() const;
+    RECT SideCropPillRect() const;
     RECT ViewModePillRect() const;
     RECT AutoScrollButtonRect() const;
     RECT PauseButtonRect() const;
